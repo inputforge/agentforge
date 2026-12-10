@@ -9,9 +9,8 @@
  * work area measures 1512x940 with the Dock hidden — but only ~1512x870 with the Dock
  * visible, which is the default. The height alone overflows there.
  *
- * State is app-scoped (`<userData>/window-state.json`) rather than repo-scoped: it
- * describes the window, not the project, and switching repos should not move the window.
- * Same read/narrow/best-effort-write shape as repoRegistry.ts.
+ * State is app-scoped (`<userData>/window-state.json`): it describes the window, not any
+ * project.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";

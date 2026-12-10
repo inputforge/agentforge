@@ -2,7 +2,19 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 
-import type { Agent, DiffComment, RemoteConfig, Ticket } from "../../common/types.ts";
+import type {
+  AssignmentReport,
+  AssignmentVerification,
+  DiffComment,
+  DocRevision,
+  InitiativeActivity,
+  InitiativeDecision,
+  Project,
+  ProjectDoc,
+  ProjectDocSummary,
+  Task,
+  Thread,
+} from "../../common/types.ts";
 import { migrations } from "./migrations/index.ts";
 import { MigrationRunner, SqliteAdapter } from "./migrator.ts";
 
@@ -42,7 +54,7 @@ const stmtCache = new Map<string, StatementSync>();
 
 function conn(): DatabaseSync {
   if (!database) {
-    throw new Error("Database is not open — call initDb(repoPath) first");
+    throw new Error("Database is not open — call initDb(dataDir) first");
   }
   return database;
 }
@@ -56,19 +68,32 @@ function q<Row = unknown>(sql: string): Stmt<Row> {
   return stmt as unknown as Stmt<Row>;
 }
 
+function inTransaction<T>(update: () => T): T {
+  const db = conn();
+  db.exec("BEGIN");
+  try {
+    const result = update();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 /**
- * Open the database under `repoPath`, apply pragmas and run migrations.
+ * Open `<dataDir>/agentforge.db`, apply pragmas and run migrations. App-scoped: one
+ * database holds every project.
  *
  * Must be called before any statement below. Nothing in this module touches the
  * filesystem at import time: a packaged app launched from the Finder has cwd
- * `/`, so resolving the DB path at import would try to create `/.agentforge`.
+ * `/`, so resolving the DB path at import would try to write under `/`.
  */
-export function initDb(repoPath: string): void {
+export function initDb(dataDir: string): void {
   if (database) {
     throw new Error("Database is already open — call closeDb() before re-opening");
   }
 
-  const dataDir = join(repoPath, ".agentforge/data");
   mkdirSync(dataDir, { recursive: true });
 
   database = new DatabaseSync(join(dataDir, "agentforge.db"));
@@ -89,479 +114,635 @@ export function closeDb(): void {
   database = null;
 }
 
-interface RawTicket {
-  id: string;
-  title: string;
-  description: string;
-  status: string;
-  baseBranch: string | null;
-  agentId: string | null;
-  worktree: string | null;
-  branch: string | null;
-  archivedAt: number | null;
-  createdAt: number;
-  updatedAt: number;
-}
-
-interface RawAgent {
-  id: string;
-  ticketId: string;
-  type: string;
-  command: string;
-  status: string;
-  worktreePath: string;
-  branch: string;
-  baseBranch: string;
-  pid: number | null;
-  startedAt: number;
-  endedAt: number | null;
-  sessionId: string | null;
-}
-
-/**
- * A planning session row.
- *
- * Not mapped to a `common/` domain type: `state` and `plan` are opaque blobs here (the
- * serialised ACP conversation and the plan markdown), and only PlanningService knows how to
- * read them. The renderer gets the parsed shape, not this.
- */
-interface RawPlanningSession {
-  id: string;
-  cwd: string;
-  acpSessionId: string | null;
-  status: string;
-  state: string | null;
-  plan: string | null;
-  planFilePath: string | null;
-  startedAt: number;
-  endedAt: number | null;
-}
-
-const TICKET_COLS = `
-  id, title, description, status,
-  base_branch  AS baseBranch,
-  agent_id     AS agentId,
-  worktree,
-  branch,
-  archived_at  AS archivedAt,
-  created_at   AS createdAt,
-  updated_at   AS updatedAt
+const ACTIVITY_COLS = `
+  id, coordinator_id AS coordinatorId, created_at AS createdAt, kind, author, body,
+  thread_id AS threadId, thread_title AS threadTitle, task_id AS taskId, task_title AS taskTitle,
+  doc_id AS docId, doc_title AS docTitle, recipient_thread_id AS recipientId,
+  recipient_title AS recipientTitle, acknowledged_at AS acknowledgedAt
 `;
 
-const AGENT_COLS = `
+type RawActivity = Omit<InitiativeActivity, "recipient"> & {
+  recipientId: string | null;
+  recipientTitle: string | null;
+  acknowledgedAt: number | null;
+};
+
+function mapActivity({
+  threadId,
+  threadTitle,
+  taskId,
+  taskTitle,
+  docId,
+  docTitle,
+  recipientId,
+  recipientTitle,
+  acknowledgedAt,
+  ...row
+}: RawActivity): InitiativeActivity {
+  return Object.assign(
+    row,
+    threadId && { threadId, threadTitle },
+    taskId && { taskId, taskTitle },
+    docId && { docId, docTitle },
+    recipientId &&
+      recipientTitle && {
+        recipient: { threadId: recipientId, title: recipientTitle, acknowledgedAt },
+      },
+  );
+}
+
+export const initiativeActivityStmts = {
+  handoff(id: number): InitiativeActivity | null {
+    const row = q<RawActivity>(
+      `SELECT ${ACTIVITY_COLS} FROM initiative_activity WHERE id = ? AND recipient_thread_id IS NOT NULL`,
+    ).get(id);
+    return row ? mapActivity(row) : null;
+  },
+  pending(
+    coordinatorId: string,
+    recipientId?: string,
+    before?: number,
+    limit = -1,
+  ): InitiativeActivity[] {
+    return q<RawActivity>(
+      `SELECT ${ACTIVITY_COLS} FROM initiative_activity
+       WHERE coordinator_id = $coordinatorId AND recipient_thread_id IS NOT NULL
+         AND acknowledged_at IS NULL AND id < $before
+         AND ($recipientId IS NULL OR recipient_thread_id = $recipientId)
+       ORDER BY id DESC LIMIT $limit`,
+    )
+      .all({
+        $coordinatorId: coordinatorId,
+        $recipientId: recipientId ?? null,
+        $before: before ?? Number.MAX_SAFE_INTEGER,
+        $limit: limit,
+      })
+      .map(mapActivity);
+  },
+  acknowledge(id: number): Changes {
+    return q(
+      "UPDATE initiative_activity SET acknowledged_at = ? WHERE id = ? AND acknowledged_at IS NULL",
+    ).run(Date.now(), id);
+  },
+  list(coordinatorId: string, limit: number, before?: number): InitiativeActivity[] {
+    return q<RawActivity>(
+      `SELECT ${ACTIVITY_COLS} FROM initiative_activity
+       WHERE coordinator_id = $coordinatorId AND id < $before
+       ORDER BY id DESC LIMIT $limit`,
+    )
+      .all({
+        $coordinatorId: coordinatorId,
+        $before: before ?? Number.MAX_SAFE_INTEGER,
+        $limit: limit,
+      })
+      .map(mapActivity);
+  },
+  insert(entry: Omit<InitiativeActivity, "id">, update?: () => void): number {
+    return inTransaction(() => {
+      update?.();
+      return q(`
+        INSERT INTO initiative_activity (
+          coordinator_id, created_at, kind, author, body, thread_id, thread_title,
+          task_id, task_title, doc_id, doc_title, recipient_thread_id, recipient_title
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        entry.coordinatorId,
+        entry.createdAt,
+        entry.kind,
+        entry.author,
+        entry.body,
+        entry.threadId ?? null,
+        entry.threadTitle ?? null,
+        entry.taskId ?? null,
+        entry.taskTitle ?? null,
+        entry.docId ?? null,
+        entry.docTitle ?? null,
+        entry.recipient?.threadId ?? null,
+        entry.recipient?.title ?? null,
+      ).lastInsertRowid;
+    });
+  },
+};
+
+const DOC_REVISION_COLS = `
+  revision, title, author, author_thread_id AS authorThreadId, updated_at AS updatedAt
+`;
+const DOC_SUMMARY_COLS = `doc_id AS id, project_id AS projectId, ${DOC_REVISION_COLS}`;
+
+export const projectDocStmts = {
+  list(projectId: string): ProjectDocSummary[] {
+    return q<ProjectDocSummary>(`
+      SELECT ${DOC_SUMMARY_COLS} FROM project_doc_revisions AS doc
+      WHERE project_id = ? AND revision = (
+        SELECT MAX(revision) FROM project_doc_revisions
+        WHERE project_id = doc.project_id AND doc_id = doc.doc_id
+      )
+      ORDER BY updated_at DESC, doc_id
+    `).all(projectId);
+  },
+  get(projectId: string, id: string, revision?: number): ProjectDoc | undefined {
+    return revision === undefined
+      ? q<ProjectDoc>(`
+          SELECT ${DOC_SUMMARY_COLS}, markdown FROM project_doc_revisions
+          WHERE project_id = ? AND doc_id = ? ORDER BY revision DESC LIMIT 1
+        `).get(projectId, id)
+      : q<ProjectDoc>(`
+          SELECT ${DOC_SUMMARY_COLS}, markdown FROM project_doc_revisions
+          WHERE project_id = ? AND doc_id = ? AND revision = ?
+        `).get(projectId, id, revision);
+  },
+  history(projectId: string, id: string): DocRevision[] {
+    return q<DocRevision>(`
+      SELECT ${DOC_REVISION_COLS} FROM project_doc_revisions
+      WHERE project_id = ? AND doc_id = ? ORDER BY revision DESC
+    `).all(projectId, id);
+  },
+  insert(doc: ProjectDoc): Changes {
+    return q(`
+      INSERT INTO project_doc_revisions
+        (project_id, doc_id, revision, title, markdown, author, author_thread_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (project_id, doc_id, revision) DO NOTHING
+    `).run(
+      doc.projectId,
+      doc.id,
+      doc.revision,
+      doc.title,
+      doc.markdown,
+      doc.author,
+      doc.authorThreadId,
+      doc.updatedAt,
+    );
+  },
+};
+
+interface RawThread extends Omit<
+  Thread,
+  "assignment" | "initiative" | "planMode" | "unread" | "verification"
+> {
+  verification: string | null;
+  planMode: number;
+  unread: number;
+  initiativeGoal: string | null;
+  initiativeDecision: string | null;
+  coordinatorId: string | null;
+  assignmentTaskId: string | null;
+  assignmentBrief: string | null;
+  assignmentStatus: AssignmentReport["status"] | null;
+  assignmentSummary: string | null;
+}
+
+const THREAD_COLS = `
   id,
-  ticket_id    AS ticketId,
-  type, command, status,
-  worktree_path AS worktreePath,
+  project_id  AS projectId,
+  title,
+  agent_type  AS agentType,
+  command,
+  mode,
+  plan_mode   AS planMode,
+  cwd,
   branch,
-  base_branch  AS baseBranch,
-  pid,
-  started_at   AS startedAt,
-  ended_at     AS endedAt,
-  session_id   AS sessionId
+  base_branch AS baseBranch,
+  status,
+  unread,
+  initiative_goal AS initiativeGoal,
+  initiative_decision AS initiativeDecision,
+  coordinator_id AS coordinatorId,
+  assignment_task_id AS assignmentTaskId,
+  assignment_brief AS assignmentBrief,
+  assignment_status AS assignmentStatus,
+  assignment_summary AS assignmentSummary,
+  verification,
+  session_id  AS sessionId,
+  archived_at AS archivedAt,
+  created_at  AS createdAt,
+  updated_at  AS updatedAt
 `;
 
-function mapTicket(row: RawTicket): Ticket {
-  return { ...row, status: row.status as Ticket["status"] };
-}
-
-function mapAgent(row: RawAgent): Agent {
+// node:sqlite rows have a null prototype; spreading hands callers ordinary objects.
+function mapThread({
+  initiativeGoal,
+  initiativeDecision,
+  coordinatorId,
+  assignmentTaskId,
+  assignmentBrief,
+  assignmentStatus,
+  assignmentSummary,
+  verification,
+  ...row
+}: RawThread): Thread {
   return {
     ...row,
-    status: row.status as Agent["status"],
-    type: row.type as Agent["type"],
+    ...(verification && { verification: JSON.parse(verification) as AssignmentVerification }),
+    initiative: initiativeGoal
+      ? {
+          goal: initiativeGoal,
+          decision:
+            initiativeDecision === null
+              ? null
+              : (JSON.parse(initiativeDecision) as InitiativeDecision),
+        }
+      : null,
+    assignment:
+      coordinatorId && assignmentBrief
+        ? {
+            coordinatorId,
+            taskId: assignmentTaskId,
+            brief: assignmentBrief,
+            report:
+              assignmentStatus && assignmentSummary
+                ? { status: assignmentStatus, summary: assignmentSummary }
+                : null,
+          }
+        : null,
+    planMode: row.planMode === 1,
+    unread: row.unread === 1,
   };
 }
 
-export const ticketStmts = {
-  delete: {
-    run: (id: string): void => {
-      q("DELETE FROM tickets WHERE id = ?").run(id);
-    },
+export const threadStmts = {
+  archive: (id: string, archivedAt: number): Changes =>
+    q(
+      `UPDATE threads SET archived_at = $archivedAt, updated_at = $archivedAt, unread = 0
+       WHERE id = $id AND archived_at IS NULL`,
+    ).run({ $archivedAt: archivedAt, $id: id }),
+  delete: (id: string): void => {
+    q("DELETE FROM threads WHERE id = ?").run(id);
   },
-  get: {
-    get: (id: string): Ticket | null => {
-      const row = q<RawTicket>(`SELECT ${TICKET_COLS} FROM tickets WHERE id = ?`).get(id);
-      return row ? mapTicket(row) : null;
-    },
+  get: (id: string): Thread | null => {
+    const row = q<RawThread>(`SELECT ${THREAD_COLS} FROM threads WHERE id = ?`).get(id);
+    return row ? mapThread(row) : null;
   },
-  insert: {
-    run: (args: {
-      $id: string;
-      $title: string;
-      $description: string;
-      $status: string;
-      $baseBranch: string | null;
-      $createdAt: number;
-      $updatedAt: number;
-    }): void => {
-      q(
-        `INSERT INTO tickets (id, title, description, status, base_branch, created_at, updated_at)
-         VALUES ($id, $title, $description, $status, $baseBranch, $createdAt, $updatedAt)`,
-      ).run(args);
-    },
+  insert: (thread: Thread): void => {
+    q(
+      `INSERT INTO threads (id, project_id, title, agent_type, command, mode, plan_mode, cwd,
+                            branch, base_branch, status, unread, session_id, archived_at,
+                            created_at, updated_at, initiative_goal, initiative_decision,
+                            coordinator_id, assignment_task_id, assignment_brief,
+                            assignment_status, assignment_summary, verification)
+       VALUES ($id, $projectId, $title, $agentType, $command, $mode, $planMode, $cwd,
+               $branch, $baseBranch, $status, $unread, $sessionId, $archivedAt,
+               $createdAt, $updatedAt, $initiativeGoal, $initiativeDecision,
+               $coordinatorId, $assignmentTaskId, $assignmentBrief,
+               $assignmentStatus, $assignmentSummary, $verification)`,
+    ).run({
+      $agentType: thread.agentType,
+      $archivedAt: thread.archivedAt,
+      $assignmentBrief: thread.assignment?.brief ?? null,
+      $assignmentStatus: thread.assignment?.report?.status ?? null,
+      $assignmentSummary: thread.assignment?.report?.summary ?? null,
+      $assignmentTaskId: thread.assignment?.taskId ?? null,
+      $baseBranch: thread.baseBranch,
+      $branch: thread.branch,
+      $command: thread.command,
+      $coordinatorId: thread.assignment?.coordinatorId ?? null,
+      $createdAt: thread.createdAt,
+      $cwd: thread.cwd,
+      $id: thread.id,
+      $initiativeDecision: thread.initiative?.decision
+        ? JSON.stringify(thread.initiative.decision)
+        : null,
+      $initiativeGoal: thread.initiative?.goal ?? null,
+      $mode: thread.mode,
+      $planMode: thread.planMode ? 1 : 0,
+      $projectId: thread.projectId,
+      $sessionId: thread.sessionId,
+      $status: thread.status,
+      $title: thread.title,
+      $verification: thread.verification ? JSON.stringify(thread.verification) : null,
+      $unread: thread.unread ? 1 : 0,
+      $updatedAt: thread.updatedAt,
+    });
   },
-  linkAgent: {
-    run: (args: {
-      $agentId: string;
-      $branch: string;
-      $worktree: string;
-      $updatedAt: number;
-      $ticketId: string;
-    }): void => {
-      q(
-        `UPDATE tickets
-         SET agent_id = $agentId, branch = $branch, worktree = $worktree, updated_at = $updatedAt
-         WHERE id = $ticketId`,
-      ).run(args);
-    },
+  listVerifiers: (coordinatorId: string): Thread[] =>
+    q<RawThread>(`SELECT ${THREAD_COLS} FROM threads
+      WHERE verification IS NOT NULL AND json_extract(verification, '$.coordinatorId') = ?
+      ORDER BY created_at DESC`)
+      .all(coordinatorId)
+      .map(mapThread),
+  setVerification: (id: string, verification: AssignmentVerification): void => {
+    q("UPDATE threads SET verification = ? WHERE id = ?").run(JSON.stringify(verification), id);
   },
-  archive: {
-    run: (args: { $archivedAt: number; $id: string }): Changes => {
-      return q(
-        `UPDATE tickets
-           SET archived_at = $archivedAt, updated_at = $archivedAt
-           WHERE id = $id AND archived_at IS NULL`,
-      ).run(args);
-    },
+  /** Live threads, most recently active first. */
+  list: (): Thread[] =>
+    q<RawThread>(
+      `SELECT ${THREAD_COLS} FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC`,
+    )
+      .all()
+      .map(mapThread),
+  listArchived: (): Thread[] =>
+    q<RawThread>(
+      `SELECT ${THREAD_COLS} FROM threads WHERE archived_at IS NOT NULL ORDER BY archived_at DESC`,
+    )
+      .all()
+      .map(mapThread),
+  listByProject: (projectId: string): Thread[] =>
+    q<RawThread>(`SELECT ${THREAD_COLS} FROM threads WHERE project_id = ?`)
+      .all(projectId)
+      .map(mapThread),
+  hasActiveCoordinator: (projectId: string): boolean =>
+    q(
+      "SELECT 1 FROM threads WHERE project_id = ? AND initiative_goal IS NOT NULL AND archived_at IS NULL LIMIT 1",
+    ).get(projectId) !== undefined,
+  listAssignments: (coordinatorId: string): Thread[] =>
+    q<RawThread>(`SELECT ${THREAD_COLS} FROM threads WHERE coordinator_id = ? ORDER BY created_at`)
+      .all(coordinatorId)
+      .map(mapThread),
+  /** Threads whose agent was mid-turn when the app last stopped. */
+  listRunning: (): Thread[] =>
+    q<RawThread>(
+      `SELECT ${THREAD_COLS} FROM threads WHERE status = 'running' AND archived_at IS NULL`,
+    )
+      .all()
+      .map(mapThread),
+  loadChatState: (id: string): string | null =>
+    q<{ chat_state: string | null }>("SELECT chat_state FROM threads WHERE id = ?").get(id)
+      ?.chat_state ?? null,
+  saveChatState: (id: string, state: string): void => {
+    q("UPDATE threads SET chat_state = ? WHERE id = ?").run(state, id);
   },
-  list: {
-    all: (): Ticket[] =>
-      q<RawTicket>(
-        `SELECT ${TICKET_COLS} FROM tickets WHERE archived_at IS NULL ORDER BY created_at DESC`,
-      )
-        .all()
-        .map(mapTicket),
+  setBaseBranch: (id: string, baseBranch: string): void => {
+    q("UPDATE threads SET base_branch = ?, updated_at = ? WHERE id = ?").run(
+      baseBranch,
+      Date.now(),
+      id,
+    );
   },
-  listArchived: {
-    all: (): Ticket[] =>
-      q<RawTicket>(
-        `SELECT ${TICKET_COLS} FROM tickets WHERE archived_at IS NOT NULL ORDER BY archived_at DESC`,
-      )
-        .all()
-        .map(mapTicket),
+  setInitiativeDecision: (id: string, decision: InitiativeDecision | null): void => {
+    q("UPDATE threads SET initiative_decision = ? WHERE id = ?").run(
+      decision ? JSON.stringify(decision) : null,
+      id,
+    );
   },
-  unarchive: {
-    run: (args: { $updatedAt: number; $id: string }): Changes => {
-      return q(
-        `UPDATE tickets
-           SET archived_at = NULL, updated_at = $updatedAt
-           WHERE id = $id AND archived_at IS NOT NULL`,
-      ).run(args);
-    },
+  clearAnsweredDecision: (id: string, decisionId: string): Changes =>
+    q(
+      "UPDATE threads SET initiative_decision = NULL WHERE id = ? AND json_extract(initiative_decision, '$.id') = ?",
+    ).run(id, decisionId),
+  startInitiative: (id: string, goal: string, title: string): void => {
+    q("UPDATE threads SET initiative_goal = ?, title = ?, updated_at = ? WHERE id = ?").run(
+      goal,
+      title,
+      Date.now(),
+      id,
+    );
   },
-  updateBaseBranch: {
-    run: (args: { $baseBranch: string; $updatedAt: number; $id: string }): void => {
-      q("UPDATE tickets SET base_branch = $baseBranch, updated_at = $updatedAt WHERE id = $id").run(
-        args,
-      );
-    },
+  setInitiativeGoal: (id: string, goal: string): void => {
+    q("UPDATE threads SET initiative_goal = ? WHERE id = ?").run(goal, id);
   },
-  updateStatus: {
-    run: (args: { $status: string; $updatedAt: number; $id: string }): void => {
-      q("UPDATE tickets SET status = $status, updated_at = $updatedAt WHERE id = $id").run(args);
-    },
+  setAssignmentReport: (id: string, report: AssignmentReport | null): void => {
+    q("UPDATE threads SET assignment_status = ?, assignment_summary = ? WHERE id = ?").run(
+      report?.status ?? null,
+      report?.summary ?? null,
+      id,
+    );
   },
-  updateTitle: {
-    run: (args: { $title: string; $updatedAt: number; $id: string }): void => {
-      q("UPDATE tickets SET title = $title, updated_at = $updatedAt WHERE id = $id").run(args);
-    },
+  setPlanMode: (id: string, planMode: boolean): void => {
+    q("UPDATE threads SET plan_mode = ?, updated_at = ? WHERE id = ?").run(
+      planMode ? 1 : 0,
+      Date.now(),
+      id,
+    );
+  },
+  setSessionId: (id: string, sessionId: string): void => {
+    q("UPDATE threads SET session_id = ? WHERE id = ?").run(sessionId, id);
+  },
+  /** `updated_at` moves with status, so the most recently active thread sorts first. */
+  setStatus: (id: string, status: Thread["status"]): void => {
+    q("UPDATE threads SET status = ?, updated_at = ? WHERE id = ?").run(status, Date.now(), id);
+  },
+  setTitle: (id: string, title: string): void => {
+    q("UPDATE threads SET title = ?, updated_at = ? WHERE id = ?").run(title, Date.now(), id);
+  },
+  setUnread: (id: string, unread: boolean): void => {
+    q("UPDATE threads SET unread = ? WHERE id = ?").run(unread ? 1 : 0, id);
+  },
+  setWorktree: (id: string, cwd: string, branch: string, baseBranch: string): void => {
+    q(
+      `UPDATE threads SET mode = 'worktree', cwd = ?, branch = ?, base_branch = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(cwd, branch, baseBranch, Date.now(), id);
+  },
+  unarchive: (id: string): Changes =>
+    q(
+      `UPDATE threads SET archived_at = NULL, updated_at = ?
+       WHERE id = ? AND archived_at IS NOT NULL`,
+    ).run(Date.now(), id),
+};
+
+const TASK_COLS = `
+  t.id,
+  t.thread_id    AS threadId,
+  th.project_id  AS projectId,
+  t.title, t.notes, t.status, t.source,
+  t.external_ref AS externalRef,
+  t.external_url AS externalUrl,
+  t.position,
+  t.created_at   AS createdAt,
+  t.updated_at   AS updatedAt,
+  (SELECT json_group_array(prerequisite_id)
+   FROM milestone_dependencies WHERE milestone_id = t.id) AS dependencyIds
+`;
+
+const TASK_FROM = "FROM tasks t JOIN threads th ON th.id = t.thread_id";
+
+type RawTask = Omit<Task, "dependsOn"> & { dependencyIds: string };
+
+function mapTask({ dependencyIds, ...task }: RawTask): Task {
+  const dependsOn = JSON.parse(dependencyIds) as string[];
+  return dependsOn.length ? { ...task, dependsOn } : task;
+}
+
+export const taskStmts = {
+  delete: (id: string): void => {
+    q("DELETE FROM tasks WHERE id = ?").run(id);
+  },
+  get: (id: string): Task | null => {
+    const row = q<RawTask>(`SELECT ${TASK_COLS} ${TASK_FROM} WHERE t.id = ?`).get(id);
+    return row ? mapTask(row) : null;
+  },
+  insert: (task: Omit<Task, "projectId">): void => {
+    q(
+      `INSERT INTO tasks (id, thread_id, title, notes, status, source, external_ref,
+                          external_url, position, created_at, updated_at)
+       VALUES ($id, $threadId, $title, $notes, $status, $source, $externalRef,
+               $externalUrl, $position, $createdAt, $updatedAt)`,
+    ).run({
+      $createdAt: task.createdAt,
+      $externalRef: task.externalRef,
+      $externalUrl: task.externalUrl,
+      $id: task.id,
+      $notes: task.notes,
+      $position: task.position,
+      $source: task.source,
+      $status: task.status,
+      $threadId: task.threadId,
+      $title: task.title,
+      $updatedAt: task.updatedAt,
+    });
+  },
+  /** Every task of every live thread. */
+  list: (): Task[] =>
+    q<RawTask>(
+      `SELECT ${TASK_COLS} ${TASK_FROM} WHERE th.archived_at IS NULL
+       ORDER BY t.thread_id, t.position`,
+    )
+      .all()
+      .map(mapTask),
+  listByThread: (threadId: string): Task[] =>
+    q<RawTask>(`SELECT ${TASK_COLS} ${TASK_FROM} WHERE t.thread_id = ? ORDER BY t.position`)
+      .all(threadId)
+      .map(mapTask),
+  setDependencies: (id: string, dependsOn: string[]): void => {
+    inTransaction(() => {
+      q("DELETE FROM milestone_dependencies WHERE milestone_id = ?").run(id);
+      for (const prerequisite of dependsOn) {
+        q("INSERT INTO milestone_dependencies (milestone_id, prerequisite_id) VALUES (?, ?)").run(
+          id,
+          prerequisite,
+        );
+      }
+    });
+  },
+  /** Next position at the end of a thread's list. */
+  nextPosition: (threadId: string): number =>
+    (q<{ p: number | null }>("SELECT MAX(position) AS p FROM tasks WHERE thread_id = ?").get(
+      threadId,
+    )?.p ?? -1) + 1,
+  update: (
+    id: string,
+    data: { title: string; notes: string; status: Task["status"]; position: number },
+  ): void => {
+    q(
+      `UPDATE tasks SET title = $title, notes = $notes, status = $status, position = $position,
+                        updated_at = $updatedAt
+       WHERE id = $id`,
+    ).run({
+      $id: id,
+      $notes: data.notes,
+      $position: data.position,
+      $status: data.status,
+      $title: data.title,
+      $updatedAt: Date.now(),
+    });
   },
 };
 
-export const agentStmts = {
-  get: {
-    get: (id: string): Agent | null => {
-      const row = q<RawAgent>(`SELECT ${AGENT_COLS} FROM agents WHERE id = ?`).get(id);
-      return row ? mapAgent(row) : null;
-    },
-  },
-  insert: {
-    run: (args: {
-      $id: string;
-      $ticketId: string;
-      $type: string;
-      $command: string;
-      $status: string;
-      $worktreePath: string;
-      $branch: string;
-      $baseBranch: string;
-      $startedAt: number;
-    }): void => {
-      q(
-        `INSERT INTO agents (id, ticket_id, type, command, status, worktree_path, branch, base_branch, started_at)
-         VALUES ($id, $ticketId, $type, $command, $status, $worktreePath, $branch, $baseBranch, $startedAt)`,
-      ).run(args);
-    },
-  },
-  /**
-   * Every agent currently referenced by a live ticket — the exact set the board needs.
-   *
-   * Scoped to `tickets.agent_id` on non-archived tickets so it mirrors `ticketStmts.list`:
-   * the two together describe one consistent working set. Not "all agents ever", which
-   * would grow without bound and ship superseded agents from restarted tickets.
-   */
-  list: {
-    all: (): Agent[] =>
-      q<RawAgent>(
-        `SELECT ${AGENT_COLS} FROM agents
-         WHERE id IN (
-           SELECT agent_id FROM tickets WHERE agent_id IS NOT NULL AND archived_at IS NULL
-         )
-         ORDER BY started_at DESC`,
-      )
-        .all()
-        .map(mapAgent),
-  },
-  listByTicket: {
-    all: (ticketId: string): Agent[] =>
-      q<RawAgent>(
-        `SELECT ${AGENT_COLS} FROM agents WHERE ticket_id = ? ORDER BY started_at DESC LIMIT 1`,
-      )
-        .all(ticketId)
-        .map(mapAgent),
-  },
-  listRunning: {
-    all: (): Agent[] =>
-      q<RawAgent>(`SELECT ${AGENT_COLS} FROM agents WHERE status = 'running'`).all().map(mapAgent),
-  },
-  loadAgentState: {
-    get: (id: string): string | null => {
-      const row = q<{ agent_state: string | null }>(
-        "SELECT agent_state FROM agents WHERE id = ?",
-      ).get(id);
-      return row?.agent_state ?? null;
-    },
-  },
-  overwriteSessionId: {
-    run: (args: { $sessionId: string; $id: string }): void => {
-      q("UPDATE agents SET session_id = $sessionId WHERE id = $id").run(args);
-    },
-  },
-  saveAgentState: {
-    run: (args: { $id: string; $agentState: string }): void => {
-      q("UPDATE agents SET agent_state = $agentState WHERE id = $id").run(args);
-    },
-  },
-  updateBaseBranch: {
-    run: (args: { $baseBranch: string; $id: string }): void => {
-      q("UPDATE agents SET base_branch = $baseBranch WHERE id = $id").run(args);
-    },
-  },
-  updatePid: {
-    run: (args: { $pid: number; $id: string }): void => {
-      q("UPDATE agents SET pid = $pid WHERE id = $id").run(args);
-    },
-  },
-  updateSessionId: {
-    run: (args: { $sessionId: string; $id: string }): void => {
-      q("UPDATE agents SET session_id = $sessionId WHERE id = $id AND session_id IS NULL").run(
-        args,
-      );
-    },
-  },
-  updateStatus: {
-    run: (args: { $id: string; $status: string; $endedAt: number | null }): void => {
-      q(`UPDATE agents SET status = $status, ended_at = $endedAt WHERE id = $id`).run(args);
-    },
-  },
-};
+/**
+ * Integration settings, keyed by scope: `GLOBAL_SCOPE` or a project id. Reads are per
+ * scope; resolving project → global is the caller's job, so it can also report which
+ * keys a project overrides.
+ */
+export const GLOBAL_SCOPE = "";
 
 export const integrationStmts = {
-  deleteAll: (provider: string): void => {
-    q("DELETE FROM integration_configs WHERE provider = ?").run(provider);
+  deleteAll: (scope: string, provider: string): void => {
+    q("DELETE FROM integration_configs WHERE scope = ? AND provider = ?").run(scope, provider);
   },
-  get: (provider: string, key: string): string | null => {
-    const row = q<{ value: string }>(
-      "SELECT value FROM integration_configs WHERE provider = ? AND key = ?",
-    ).get(provider, key);
-    return row?.value ?? null;
+  deleteScope: (scope: string): void => {
+    q("DELETE FROM integration_configs WHERE scope = ?").run(scope);
   },
-  getAll: (provider: string): Record<string, string> => {
+  getAll: (scope: string, provider: string): Record<string, string> => {
     const rows = q<{ key: string; value: string }>(
-      "SELECT key, value FROM integration_configs WHERE provider = ?",
-    ).all(provider);
+      "SELECT key, value FROM integration_configs WHERE scope = ? AND provider = ?",
+    ).all(scope, provider);
     return Object.fromEntries(rows.map((r) => [r.key, r.value]));
   },
-  set: (provider: string, key: string, value: string): void => {
+  set: (scope: string, provider: string, key: string, value: string): void => {
     q(
-      `INSERT INTO integration_configs (provider, key, value)
-       VALUES (?, ?, ?)
-       ON CONFLICT (provider, key) DO UPDATE SET value = excluded.value`,
-    ).run(provider, key, value);
+      `INSERT INTO integration_configs (scope, provider, key, value)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (scope, provider, key) DO UPDATE SET value = excluded.value`,
+    ).run(scope, provider, key, value);
   },
 };
 
 export const diffCommentStmts = {
-  delete: {
-    run: (id: string, agentId: string): void => {
-      q("DELETE FROM diff_comments WHERE id = ? AND agent_id = ?").run(id, agentId);
-    },
+  delete: (id: string, threadId: string): void => {
+    q("DELETE FROM diff_comments WHERE id = ? AND thread_id = ?").run(id, threadId);
   },
-  deleteByAgent: {
-    run: (agentId: string): void => {
-      q("DELETE FROM diff_comments WHERE agent_id = ?").run(agentId);
-    },
+  deleteByThread: (threadId: string): void => {
+    q("DELETE FROM diff_comments WHERE thread_id = ?").run(threadId);
   },
-  insert: {
-    run: (args: {
-      $id: string;
-      $agentId: string;
-      $filePath: string;
-      $side: string;
-      $startLine: number;
-      $endLine: number;
-      $content: string;
-      $createdAt: number;
-    }): void => {
-      q(
-        `INSERT INTO diff_comments (id, agent_id, file_path, side, start_line, end_line, content, created_at)
-         VALUES ($id, $agentId, $filePath, $side, $startLine, $endLine, $content, $createdAt)`,
-      ).run(args);
-    },
+  insert: (comment: DiffComment): void => {
+    q(
+      `INSERT INTO diff_comments (id, thread_id, file_path, side, start_line, end_line, content, created_at)
+       VALUES ($id, $threadId, $filePath, $side, $startLine, $endLine, $content, $createdAt)`,
+    ).run({
+      $content: comment.content,
+      $createdAt: comment.createdAt,
+      $endLine: comment.endLine,
+      $filePath: comment.filePath,
+      $id: comment.id,
+      $side: comment.side,
+      $startLine: comment.startLine,
+      $threadId: comment.threadId,
+    });
   },
-  listByAgent: {
-    all: (agentId: string): DiffComment[] =>
-      q<DiffComment>(
-        `SELECT id, agent_id AS agentId, file_path AS filePath, side,
-                  start_line AS startLine, end_line AS endLine,
-                  content, created_at AS createdAt
-           FROM diff_comments WHERE agent_id = ? ORDER BY created_at ASC`,
-      )
-        .all(agentId)
-        // node:sqlite rows have a null prototype; hand callers ordinary objects.
-        .map((row) => Object.assign({}, row)),
-  },
+  listByThread: (threadId: string): DiffComment[] =>
+    q<DiffComment>(
+      `SELECT id, thread_id AS threadId, file_path AS filePath, side,
+              start_line AS startLine, end_line AS endLine,
+              content, created_at AS createdAt
+       FROM diff_comments WHERE thread_id = ? ORDER BY created_at ASC`,
+    )
+      .all(threadId)
+      .map((row) => Object.assign({}, row)),
 };
 
-export const remoteStmts = {
+const PROJECT_COLS = `
+  id, name,
+  local_path  AS localPath,
+  repo_url    AS repoUrl,
+  base_branch AS baseBranch,
+  created_at  AS createdAt
+`;
+
+export const projectStmts = {
+  delete: {
+    run: (id: string): void => {
+      q("DELETE FROM projects WHERE id = ?").run(id);
+    },
+  },
   get: {
-    get: (): RemoteConfig | null => {
-      const row = q<RemoteConfig>(
-        "SELECT repo_url AS repoUrl, base_branch AS baseBranch, local_path AS localPath FROM remote_config WHERE id = 1",
-      ).get();
+    get: (id: string): Project | null => {
+      const row = q<Project>(`SELECT ${PROJECT_COLS} FROM projects WHERE id = ?`).get(id);
       // node:sqlite rows have a null prototype; hand callers an ordinary object.
       return row ? { ...row } : null;
     },
   },
-  upsert: {
-    run: (args: { $repoUrl: string; $baseBranch: string; $localPath: string }): void => {
-      q(
-        `INSERT INTO remote_config (id, repo_url, base_branch, local_path)
-         VALUES (1, $repoUrl, $baseBranch, $localPath)
-         ON CONFLICT (id) DO UPDATE SET
-           repo_url    = excluded.repo_url,
-           base_branch = excluded.base_branch,
-           local_path  = excluded.local_path`,
-      ).run(args);
+  getByPath: {
+    get: (localPath: string): Project | null => {
+      const row = q<Project>(`SELECT ${PROJECT_COLS} FROM projects WHERE local_path = ?`).get(
+        localPath,
+      );
+      return row ? { ...row } : null;
     },
-  },
-};
-
-/**
- * Ticket dependency edges. `depends_on_ticket_id` must land before `ticket_id` can start.
- *
- * Both columns FK to `tickets` with ON DELETE CASCADE, so deleting a ticket drops its edges
- * without any bookkeeping here.
- */
-export const ticketDependencyStmts = {
-  /**
-   * Idempotent: the PK already rejects duplicates, and re-adding an edge is not an error
-   * worth surfacing to a caller who just wants the edge to exist.
-   */
-  add: {
-    run: (ticketId: string, dependsOnTicketId: string): void => {
-      q(
-        `INSERT OR IGNORE INTO ticket_dependencies (ticket_id, depends_on_ticket_id)
-         VALUES (?, ?)`,
-      ).run(ticketId, dependsOnTicketId);
-    },
-  },
-  /** Everything `ticketId` is waiting on. */
-  listBlockers: {
-    all: (ticketId: string): string[] =>
-      q<{ depends_on_ticket_id: string }>(
-        "SELECT depends_on_ticket_id FROM ticket_dependencies WHERE ticket_id = ?",
-      )
-        .all(ticketId)
-        .map((row) => row.depends_on_ticket_id),
-  },
-  /** Everything waiting on `ticketId` — the question auto-start asks when a ticket lands. */
-  listDependents: {
-    all: (ticketId: string): string[] =>
-      q<{ ticket_id: string }>(
-        "SELECT ticket_id FROM ticket_dependencies WHERE depends_on_ticket_id = ?",
-      )
-        .all(ticketId)
-        .map((row) => row.ticket_id),
-  },
-  /**
-   * Every edge on the board, for `ticketsToAutoStart` (common/autoStart.ts) — that function
-   * takes the full graph rather than one ticket's blockers, the same shape
-   * `countNeedsAttention` takes full tickets/agents arrays, so it stays a pure, testable
-   * function instead of a callback threaded through DB queries.
-   */
-  listAll: {
-    all: (): { ticketId: string; dependsOnTicketId: string }[] =>
-      q<{ ticket_id: string; depends_on_ticket_id: string }>(
-        "SELECT ticket_id, depends_on_ticket_id FROM ticket_dependencies",
-      )
-        .all()
-        .map((row) => ({ dependsOnTicketId: row.depends_on_ticket_id, ticketId: row.ticket_id })),
-  },
-};
-
-/** An interactive planning session: the conversation that produces tickets. */
-export const planningStmts = {
-  get: {
-    get: (id: string): RawPlanningSession | null =>
-      q<RawPlanningSession>(
-        `SELECT id, cwd, acp_session_id AS acpSessionId, status, state, plan,
-                plan_file_path AS planFilePath, started_at AS startedAt, ended_at AS endedAt
-         FROM planning_sessions WHERE id = ?`,
-      ).get(id) ?? null,
   },
   insert: {
-    run: (args: { $id: string; $cwd: string; $startedAt: number }): void => {
+    run: (project: Project): void => {
       q(
-        `INSERT INTO planning_sessions (id, cwd, status, started_at)
-         VALUES ($id, $cwd, 'idle', $startedAt)`,
-      ).run(args);
+        `INSERT INTO projects (id, name, local_path, repo_url, base_branch, created_at)
+         VALUES ($id, $name, $localPath, $repoUrl, $baseBranch, $createdAt)`,
+      ).run({
+        $baseBranch: project.baseBranch,
+        $createdAt: project.createdAt,
+        $id: project.id,
+        $localPath: project.localPath,
+        $name: project.name,
+        $repoUrl: project.repoUrl,
+      });
     },
   },
-  /** The most recent session, for reattaching the UI after a reload or restart. */
-  latest: {
-    get: (): RawPlanningSession | null =>
-      q<RawPlanningSession>(
-        `SELECT id, cwd, acp_session_id AS acpSessionId, status, state, plan,
-                plan_file_path AS planFilePath, started_at AS startedAt, ended_at AS endedAt
-         FROM planning_sessions ORDER BY started_at DESC LIMIT 1`,
-      ).get() ?? null,
+  list: {
+    all: (): Project[] =>
+      q<Project>(`SELECT ${PROJECT_COLS} FROM projects ORDER BY name COLLATE NOCASE`)
+        .all()
+        // node:sqlite rows have a null prototype; hand callers ordinary objects.
+        .map((row) => Object.assign({}, row)),
   },
-  /** The plan itself, captured from ExitPlanMode. */
-  savePlan: {
-    run: (args: { $id: string; $plan: string; $planFilePath: string | null }): void => {
-      q(
-        `UPDATE planning_sessions
-         SET plan = $plan, plan_file_path = $planFilePath
-         WHERE id = $id`,
-      ).run(args);
-    },
-  },
-  saveState: {
-    run: (args: { $id: string; $state: string; $acpSessionId: string | null }): void => {
-      q(
-        `UPDATE planning_sessions
-         SET state = $state, acp_session_id = $acpSessionId
-         WHERE id = $id`,
-      ).run(args);
-    },
-  },
-  setStatus: {
-    run: (args: { $id: string; $status: string; $endedAt: number | null }): void => {
-      q("UPDATE planning_sessions SET status = $status, ended_at = $endedAt WHERE id = $id").run(
-        args,
-      );
+  update: {
+    run: (args: { $id: string; $name: string; $baseBranch: string }): void => {
+      q("UPDATE projects SET name = $name, base_branch = $baseBranch WHERE id = $id").run(args);
     },
   },
 };

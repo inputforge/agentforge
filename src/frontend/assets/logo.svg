@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="512"
+   height="512"
+   viewBox="0 0 512 512"
+   version="1.1"
+   id="svg1"
+   xmlns="http://www.w3.org/2000/svg">
+<g id="layer1">
+    <!-- > symbol: 32px pixel blocks, cols 5-11, rows 10-21, centered at y=256 -->
+    <path
+       d="M 64,160 h 32 v 32 h -32 z M 96,192 h 32 v 32 h -32 z M 128,224 h 32 v 64 h -32 z M 96,288 h 32 v 32 h -32 z M 64,320 h 32 v 32 h -32 z"
+       id="text1"
+       style="fill:#67e8f9"
+       aria-label="&gt;" />
+    <!-- robot face square: cols 14-29, rows 8-23 (256x256) -->
+    <rect id="rect2" style="fill:#67e8f9" x="192" y="128" width="256" height="256" />
+    <!-- left eye -->
+    <rect id="rect3" style="fill:#ffffff" x="240" y="176" width="48" height="48" />
+    <!-- right eye — symmetric about square center x=320 -->
+    <rect id="rect4" style="fill:#ffffff" x="352" y="176" width="48" height="48" />
+    <!-- nose: 16x16 centered at x=320, y=256 -->
+    <rect style="fill:#ffffff" x="312" y="248" width="16" height="16" />
+    <!-- mouth: alternating 16x32 blocks centered at x=320, y=304 -->
+    <rect style="fill:#ffffff" x="240" y="288" width="16" height="32" />
+    <rect style="fill:#ffffff" x="272" y="288" width="16" height="32" />
+    <rect style="fill:#ffffff" x="304" y="288" width="32" height="32" />
+    <rect style="fill:#ffffff" x="352" y="288" width="16" height="32" />
+    <rect style="fill:#ffffff" x="384" y="288" width="16" height="32" />
+  </g>
+</svg>

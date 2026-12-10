@@ -1,13 +1,21 @@
 import { BRIDGE_KEY } from "../../common/ipc";
 import type {
-  AgentTypeArg,
+  CreateThreadInput,
   GitHubIssueState,
   IntegrationProvider,
   IpcArgs,
   IpcMethod,
   IpcResult,
+  MoveToWorktreeOptions,
 } from "../../common/ipc";
-import type { RemoteConfig, TicketStatus } from "../types";
+import type {
+  AgentType,
+  DecisionAnswer,
+  DocContent,
+  IssueImport,
+  PromptOptions,
+  TaskStatus,
+} from "../types";
 
 /**
  * Every call goes through the preload bridge. Method names and their arg/result
@@ -23,6 +31,88 @@ function invoke<M extends IpcMethod>(method: M, ...args: IpcArgs<M>): Promise<Ip
 
 export const api = {
   agents: {
+    claudePath: () => invoke("agents.claude.path"),
+    config: (projectId: string, agentType: AgentType, customCommand?: string) =>
+      invoke("agents.config", projectId, agentType, customCommand),
+  },
+  attachments: {
+    pick: () => invoke("attachments.pick"),
+  },
+  docs: {
+    create: (projectId: string, content: DocContent) => invoke("docs.create", projectId, content),
+    history: (projectId: string, id: string) => invoke("docs.history", projectId, id),
+    list: (projectId: string) => invoke("docs.list", projectId),
+    read: (projectId: string, id: string, revision?: number) =>
+      invoke("docs.read", projectId, id, revision),
+    update: (projectId: string, id: string, revision: number, content: DocContent) =>
+      invoke("docs.update", projectId, id, revision, content),
+  },
+  initiatives: {
+    acknowledgeHandoff: (activityId: number) =>
+      invoke("initiatives.acknowledgeHandoff", activityId),
+    handoffs: (coordinatorId: string, recipientId?: string) =>
+      invoke("initiatives.handoffs", coordinatorId, recipientId),
+    activity: (coordinatorId: string, before?: number) =>
+      invoke("initiatives.activity", coordinatorId, before),
+  },
+  integrations: {
+    codex: {
+      status: () => invoke("integrations.codex.status"),
+    },
+    deleteConfig: (provider: IntegrationProvider, projectId: string | null) =>
+      invoke("integrations.deleteConfig", provider, projectId),
+    disconnectAccount: (provider: IntegrationProvider) =>
+      invoke("integrations.disconnectAccount", provider),
+    getConfig: (provider: IntegrationProvider, projectId: string | null) =>
+      invoke("integrations.getConfig", provider, projectId),
+    github: {
+      listIssues: (projectId: string, state: GitHubIssueState = "open") =>
+        invoke("integrations.github.listIssues", projectId, state),
+    },
+    linear: {
+      listIssues: (projectId: string) => invoke("integrations.linear.listIssues", projectId),
+      listTeams: () => invoke("integrations.linear.listTeams"),
+    },
+    saveConfig: (
+      provider: IntegrationProvider,
+      data: Record<string, string>,
+      projectId: string | null,
+    ) => invoke("integrations.saveConfig", provider, data, projectId),
+  },
+
+  projects: {
+    add: (path: string) => invoke("projects.add", path),
+    list: () => invoke("projects.list"),
+    pickDirectory: () => invoke("projects.pickDirectory"),
+    remove: (id: string) => invoke("projects.remove", id),
+    update: (id: string, data: { name?: string; baseBranch?: string }) =>
+      invoke("projects.update", id, data),
+  },
+
+  remote: {
+    listBranches: (projectId: string) => invoke("remote.listBranches", projectId),
+    pull: (projectId: string) => invoke("remote.pull", projectId),
+  },
+
+  shell: {
+    create: (projectId: string) => invoke("shell.create", projectId),
+    kill: (id: string) => invoke("shell.kill", id),
+  },
+
+  tasks: {
+    create: (data: { threadId: string; title: string; notes?: string }) =>
+      invoke("tasks.create", data),
+    delete: (id: string) => invoke("tasks.delete", id),
+    importIssues: (threadId: string, issues: IssueImport[]) =>
+      invoke("tasks.importIssues", threadId, issues),
+    list: () => invoke("tasks.list"),
+    move: (id: string, status: TaskStatus, position?: number) =>
+      invoke("tasks.move", id, status, position),
+    update: (id: string, data: { title?: string; notes?: string }) =>
+      invoke("tasks.update", id, data),
+  },
+
+  threads: {
     addComment: (
       id: string,
       filePath: string,
@@ -30,78 +120,35 @@ export const api = {
       startLine: number,
       endLine: number,
       content: string,
-    ) => invoke("agents.addComment", id, filePath, side, startLine, endLine, content),
-    commit: (id: string, message?: string) => invoke("agents.commit", id, message),
-    createShell: (id: string) => invoke("agents.createShell", id),
-    deleteComment: (id: string, commentId: string) => invoke("agents.deleteComment", id, commentId),
-    get: (id: string) => invoke("agents.get", id),
-    getAcpState: (id: string) => invoke("agents.getAcpState", id),
-    list: () => invoke("agents.list"),
-    getDiff: (id: string) => invoke("agents.getDiff", id),
-    interrupt: (id: string) => invoke("agents.interrupt", id),
-    kill: (id: string) => invoke("agents.kill", id),
-    listComments: (id: string) => invoke("agents.listComments", id),
-    merge: (id: string) => invoke("agents.merge", id),
-    rebase: (id: string) => invoke("agents.rebase", id),
-    restart: (id: string) => invoke("agents.restart", id),
-    sendInput: (id: string, input: string, clientId?: string) =>
-      invoke("agents.sendInput", id, input, clientId),
-    submitReview: (id: string) => invoke("agents.submitReview", id),
-  },
-
-  integrations: {
-    codex: {
-      status: () => invoke("integrations.codex.status"),
-    },
-    deleteConfig: (provider: IntegrationProvider) => invoke("integrations.deleteConfig", provider),
-    disconnectAccount: (provider: IntegrationProvider) =>
-      invoke("integrations.disconnectAccount", provider),
-    getConfig: (provider: IntegrationProvider) => invoke("integrations.getConfig", provider),
-    github: {
-      listIssues: (state: GitHubIssueState = "open") =>
-        invoke("integrations.github.listIssues", state),
-    },
-    linear: {
-      listIssues: () => invoke("integrations.linear.listIssues"),
-      listTeams: () => invoke("integrations.linear.listTeams"),
-    },
-    saveConfig: (provider: IntegrationProvider, data: Record<string, string>) =>
-      invoke("integrations.saveConfig", provider, data),
-  },
-
-  remote: {
-    clone: (config: RemoteConfig) => invoke("remote.clone", config),
-    detect: (path?: string) => invoke("remote.detect", path),
-    getBranch: () => invoke("remote.getBranch"),
-    getConfig: () => invoke("remote.getConfig"),
-    listBranches: () => invoke("remote.listBranches"),
-    pull: (localPath: string) => invoke("remote.pull", localPath),
-    push: (branch: string, localPath: string) => invoke("remote.push", branch, localPath),
-  },
-
-  shell: {
-    create: () => invoke("shell.create"),
-    kill: (id: string) => invoke("shell.kill", id),
-  },
-
-  planning: {
-    latest: () => invoke("planning.latest"),
-    send: (id: string, text: string) => invoke("planning.send", id, text),
-    start: () => invoke("planning.start"),
-    toTickets: (id: string) => invoke("planning.toTickets", id),
-  },
-  tickets: {
-    archive: (id: string) => invoke("tickets.archive", id),
-    create: (data: { title: string; description: string }) => invoke("tickets.create", data),
-    delete: (id: string) => invoke("tickets.delete", id),
-    list: () => invoke("tickets.list"),
-    listArchived: () => invoke("tickets.listArchived"),
-    listDependencies: () => invoke("tickets.listDependencies"),
-    spawn: (id: string, agentType: AgentTypeArg, customCommand?: string) =>
-      invoke("tickets.spawn", id, agentType, customCommand),
-    unarchive: (id: string) => invoke("tickets.unarchive", id),
-    updateBaseBranch: (id: string, baseBranch: string) =>
-      invoke("tickets.updateBaseBranch", id, baseBranch),
-    updateStatus: (id: string, status: TicketStatus) => invoke("tickets.updateStatus", id, status),
+    ) => invoke("threads.addComment", id, filePath, side, startLine, endLine, content),
+    answerDecision: (id: string, decisionId: string, answer: DecisionAnswer) =>
+      invoke("threads.answerDecision", id, decisionId, answer),
+    archive: (id: string) => invoke("threads.archive", id),
+    commit: (id: string) => invoke("threads.commit", id),
+    create: (input: CreateThreadInput) => invoke("threads.create", input),
+    createShell: (id: string) => invoke("threads.createShell", id),
+    delete: (id: string) => invoke("threads.delete", id),
+    deleteComment: (id: string, commentId: string) =>
+      invoke("threads.deleteComment", id, commentId),
+    exitPlanMode: (id: string) => invoke("threads.exitPlanMode", id),
+    getChat: (id: string) => invoke("threads.getChat", id),
+    getDiff: (id: string) => invoke("threads.getDiff", id),
+    interrupt: (id: string) => invoke("threads.interrupt", id),
+    list: () => invoke("threads.list"),
+    listArchived: () => invoke("threads.listArchived"),
+    listComments: (id: string) => invoke("threads.listComments", id),
+    markRead: (id: string) => invoke("threads.markRead", id),
+    moveToWorktree: (id: string, options?: MoveToWorktreeOptions) =>
+      invoke("threads.moveToWorktree", id, options),
+    rebase: (id: string) => invoke("threads.rebase", id),
+    rename: (id: string, title: string) => invoke("threads.rename", id, title),
+    restart: (id: string) => invoke("threads.restart", id),
+    config: (id: string) => invoke("threads.config", id),
+    send: (id: string, text: string, clientId?: string, options?: PromptOptions) =>
+      invoke("threads.send", id, text, clientId, options),
+    setBaseBranch: (id: string, baseBranch: string) =>
+      invoke("threads.setBaseBranch", id, baseBranch),
+    submitReview: (id: string) => invoke("threads.submitReview", id),
+    unarchive: (id: string) => invoke("threads.unarchive", id),
   },
 };

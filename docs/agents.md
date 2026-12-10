@@ -4,54 +4,69 @@ AgentForge can run any coding agent that ships as a CLI. Three agent types are b
 
 ## Built-in agents
 
+Every agent speaks **ACP** (Agent Client Protocol) as a child process over stdio.
+
 ### Claude (claude-code)
 
-Runs [Claude Code](https://docs.anthropic.com/en/docs/claude-code) by Anthropic.
+Runs [Claude Code](https://docs.anthropic.com/en/docs/claude-code) through the bundled
+`claude-agent-acp` adapter. Tool permissions are approved automatically, except in plan
+mode, where only read-only work is allowed. Claude is the only agent with plan mode.
 
-**Command:** `claude --dangerously-skip-permissions "<your description>"`
-
-Claude Code gets the ticket description as an inline prompt and runs non-interactively. AgentForge injects lifecycle hooks into the worktree so that:
-
-- The ticket moves to **Review** as soon as Claude's `Stop` hook fires (more reliable than watching the process exit)
-- Permission requests are auto-approved so Claude is never blocked
-- Claude notifications and task titles are surfaced in the Kanban board
-- If the backend restarts, Claude sessions are resumed automatically via their session ID
-
-**Requirements:** `claude` must be on your PATH and authenticated (`claude auth login`).
+**Requirements:** `claude` on your PATH (or `CLAUDE_CODE_EXECUTABLE`), signed in.
 
 ### Codex (codex)
 
-Runs [OpenAI Codex CLI](https://github.com/openai/codex).
+Runs OpenAI Codex through [`codex-acp`](https://github.com/zed-industries/codex-acp).
 
-**Command:** `codex "<your description>"`
-
-**Requirements:** `codex` must be on your PATH and authenticated (`codex login`).
+**Requirements:** `codex-acp` on your PATH (or `CODEX_ACP_PATH`), signed in. The new-thread
+dialog disables Codex and says why if it is missing or signed out.
 
 ### Custom
 
-Type any shell command. The command runs in the agent worktree with its PATH inherited from your login shell.
+Any command that starts an ACP agent, e.g. `gemini --experimental-acp`. It runs in the
+thread's directory with your login shell's PATH.
 
-**Examples:**
+## AgentForge tools
 
-```
-aider --yes-always
-aider --model gpt-4o --yes-always
-python my_agent.py
-```
+AgentForge exposes the `agentforge` MCP server to agents that support MCP over ACP.
+Agents can use the tools directly from their turns.
 
-The command is run as-is, without the ticket description appended. Include whatever arguments you need.
+- **Tasks** — `list_tasks`, `create_task`, `update_task`, scoped to the thread, keep the
+  board current.
+- **Project docs** — `list_docs`, `read_doc`, `create_doc`, and `update_doc` work with the
+  same Markdown documents you can open from **DOCS** in the project overview. Updates
+  require the revision returned by `read_doc`. Plan-mode threads can list and read docs.
+- **Other threads** — `list_threads`, `read_thread`, `spawn_agent`, `send_message`,
+  `wait_for_threads` and `interrupt_thread`. An agent that wants help starts a new thread
+  instead of a hidden subagent, so the helper appears on the board with its own chat,
+  diff and shell. Messages name the sender and start an idle receiver or steer its
+  active turn. If the receiver cannot accept steering, the tool returns an error.
+  A thread can block until others finish and read their final replies.
+  Plan-mode threads can read and wait on other threads, but not start or message them.
+- **Delegation** — `spawn_agent` supports `worker` for implementation, `scout` for
+  read-only research, and `verifier` for checking a worker’s commit in its existing checkout.
+  The coordinator can collect results with `wait_for_threads` or `read_thread`.
+- **Handoffs** — Call `list_initiative_activity` with `pendingForMe: true` to see
+  unacknowledged handoffs addressed to the calling thread.
+
+For Claude Code these replace its built-in subagent tools (`Agent`, `SendMessage` and the
+rest), which AgentForge turns off for its sessions.
 
 ## Writing good prompts
 
-The ticket description is the agent's task prompt. A few tips:
+The thread's first message is the agent's task prompt. A few tips:
 
 - **Be specific.** "Add pagination to the `/api/posts` endpoint, max 20 items per page, cursor-based" works better than "add pagination".
 - **Name the files** you want changed if you know them — agents work faster when they don't have to search.
 - **Specify constraints** up front — test requirements, style rules, APIs that must not change.
-- **One ticket, one concern.** Agents lose coherence when asked to do several unrelated things at once.
+- **One thread, one concern.** Agents lose coherence when asked to do several unrelated things at once.
 
 ## How worktrees work
 
-Each agent gets an isolated git worktree — a full working copy of the repository on a dedicated branch (`agent/<ticketId>`). Changes the agent makes are completely separate from your working directory and from other running agents. When the ticket is merged or moved to **Done**, the worktree and branch are removed.
+A worktree thread gets an isolated git worktree — a full working copy of the repository on
+its own branch (`agent/<threadId>`). Its changes are separate from your checkout and from
+other threads, so several agents can work on the same repository in parallel. Deleting a
+thread removes its worktree; merging archives it.
 
-This means you can run multiple agents in parallel on the same repository without them interfering with each other.
+Local threads work directly in your checkout. Use them for quick changes or investigation,
+and **MOVE TO WORKTREE** if the work grows.

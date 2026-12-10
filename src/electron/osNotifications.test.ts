@@ -74,7 +74,7 @@ describe("notifyIfUnfocused", () => {
     notifyIfUnfocused(payload(), fakeWindow({ focused: false }), vi.fn());
 
     expect(shown).toHaveLength(1);
-    expect(shown[0]!.title).toBe("Agent finished");
+    expect(shown[0]!.title).toBe("Agent is waiting for you");
     expect(shown[0]!.body).toContain("Fix auth");
   });
 
@@ -115,10 +115,14 @@ describe("notifyIfUnfocused", () => {
     expect(shown).toHaveLength(0);
   });
 
-  it("ignores merge-conflict", () => {
-    // Emitted by the renderer when the user clicks MERGE, so they are present by
+  it("ignores rebase-conflict", () => {
+    // Emitted by the renderer when the user clicks REBASE, so they are present by
     // definition. It never reaches main's send, but the filter is explicit anyway.
-    notifyIfUnfocused(payload({ type: "merge-conflict" }), fakeWindow({ focused: false }), vi.fn());
+    notifyIfUnfocused(
+      payload({ type: "rebase-conflict" }),
+      fakeWindow({ focused: false }),
+      vi.fn(),
+    );
 
     expect(shown).toHaveLength(0);
   });
@@ -131,17 +135,17 @@ describe("notifyIfUnfocused", () => {
     expect(shown).toHaveLength(0);
   });
 
-  it("routes a click to the payload's ticket", () => {
+  it("routes a click to the payload's thread", () => {
     const onClick = vi.fn();
 
-    notifyIfUnfocused(payload({ ticketId: "t-42" }), fakeWindow({ focused: false }), onClick);
+    notifyIfUnfocused(payload({ threadId: "t-42" }), fakeWindow({ focused: false }), onClick);
     expect(clickHandlers).toHaveLength(1);
     clickHandlers[0]!();
 
     expect(onClick).toHaveBeenCalledWith("t-42");
   });
 
-  it("registers no click handler when there is no ticket to open", () => {
+  it("registers no click handler when there is no thread to open", () => {
     // A notification with nowhere to go must not present itself as clickable.
     notifyIfUnfocused(payload(), fakeWindow({ focused: false }), vi.fn());
 

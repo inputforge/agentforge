@@ -30,34 +30,34 @@ npm run dev
 
 An AgentForge window opens.
 
-## Connect your repository
+## Add a project
 
-On first run AgentForge asks you to pick the git repository agents should work in, and
-remembers it for next time. The header shows the repo URL and current branch once
-detected. To point AgentForge at a different repository, set `REPO_PATH`:
+Click **ADD PROJECT** (or **+** in the **PROJECTS** sidebar) and pick the git repository
+agents should work in. Add more repositories the same way. Selecting a project scopes the
+board and the sidebar's thread list to it; **ALL PROJECTS** shows everything. Hover a
+project for **pull** and **terminal** actions on its checkout.
 
-```bash
-REPO_PATH=/path/to/myproject npm run dev
-```
+## Start a thread
 
-## Create your first ticket
+Click **NEW THREAD** at the top of the board (or under the project in the sidebar):
 
-Click **+ TICKET** in the header and describe the task. Write it the way you'd describe it to a developer — the more detail you give, the better the agent will do.
+- **Prompt** — what the agent should do. Write it the way you'd brief a developer.
+- **Agent** — **Claude**, **Codex**, or **Custom** (any ACP agent command).
+- **Where** — **LOCAL** works in the project checkout; **NEW WORKTREE** gives the thread its
+  own branch (`agent/<threadId>`) under `<repo>/.agentforge/worktrees/`.
+- **Plan mode** (Claude only) — read-only research; the agent's plan becomes tasks.
 
-The first line of your description becomes the ticket title automatically. Check **Start now** to skip the backlog and immediately launch an agent.
+The thread opens in the content pane and the agent starts on your prompt.
 
-## Launch an agent
+## Work with tasks
 
-Drag the ticket from **BACKLOG** into **IN PROGRESS**, or click the ticket to open it and move it. A launcher panel appears — pick an agent:
+The board shows the tasks of every visible thread. The agent adds and updates tasks
+itself; you can add your own from the thread's **TASKS** tab or import GitHub/Linear
+issues there. Drag a task to **IN PROGRESS** to have its agent pick it up.
 
-- **Claude** — uses `claude --dangerously-skip-permissions` with your description as the prompt
-- **Codex** — uses `codex` with your description as the prompt
-- **Custom** — type any CLI command
+## Review and ship
 
-The agent starts immediately in an isolated git worktree. You can watch it work in the live terminal on the right. If the agent exits with an error, click **RELAUNCH** to restart it.
+Open the thread's **DIFF** panel to review changes and leave line comments, then **SUBMIT
+REVIEW** to send them to the agent. Use your usual Git or pull request workflow to land the changes. Archive the thread when you are finished with it.
 
-## Review and merge
-
-When the agent finishes, the ticket moves to **REVIEW** automatically. Click the ticket to open it, review the diff, and click **MERGE TO MAIN** to merge the changes back to your base branch.
-
-That's the full loop. For more detail on each step, see the [Workflow guide](./workflow.md).
+That's the full loop. For more detail, see the [Workflow guide](./workflow.md).

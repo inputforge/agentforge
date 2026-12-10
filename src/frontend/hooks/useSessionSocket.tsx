@@ -3,86 +3,83 @@ import type { ReactNode } from "react";
 
 import { BRIDGE_KEY } from "../../common/ipc";
 import type { SessionEvent } from "../../common/ipc";
+import { api } from "../lib/api";
 import { useStore } from "../store";
+
+function handleEvent(event: SessionEvent): void {
+  const store = useStore.getState();
+  switch (event.type) {
+    case "thread-updated": {
+      const startedInitiative =
+        event.thread.initiative &&
+        !store.threads.find((thread) => thread.id === event.thread.id)?.initiative;
+      store.upsertThread(event.thread);
+      if (startedInitiative && store.activeThreadId === event.thread.id) {
+        store.showPanel("initiative");
+      }
+      // A turn that ends while its thread is open has been seen already.
+      if (
+        event.thread.unread &&
+        !store.newThreadPreset &&
+        store.activeThreadId === event.thread.id
+      ) {
+        void api.threads.markRead(event.thread.id).catch(() => {
+          /* stays unread until the next open */
+        });
+      }
+      break;
+    }
+    case "threads-sync": {
+      store.setThreads(event.threads, event.archivedThreads);
+      break;
+    }
+    case "tasks-updated": {
+      store.setThreadTasks(event.threadId, event.tasks);
+      break;
+    }
+    case "chat-updated": {
+      store.setChat(event.threadId, event.state);
+      break;
+    }
+    case "diff-updated": {
+      store.setDiff(event.threadId, event.diff);
+      break;
+    }
+    case "notification": {
+      store.addNotification(event.notification);
+      break;
+    }
+    case "projects-updated": {
+      store.setProjects(event.projects);
+      break;
+    }
+    case "branches-updated": {
+      void store.fetchBranches(event.projectId);
+      break;
+    }
+    case "initiative-activity-updated": {
+      store.refreshInitiativeActivity(event.coordinatorId);
+      break;
+    }
+    case "doc-updated": {
+      store.upsertDoc(event.doc);
+      break;
+    }
+    case "focus-thread": {
+      // An OS notification was clicked; main has focused the window, routing is ours.
+      store.openThread(event.threadId);
+      break;
+    }
+  }
+}
 
 /**
  * Subscribes the store to main's app events for the lifetime of the app.
  *
- * There is no socket and no connection to lose: the bridge is an in-process IPC
- * channel that exists as long as the renderer does. Hence no reconnect timer, no
- * open/close handling, and no JSON parsing — events arrive structured-cloned.
+ * There is no socket and no connection to lose: the bridge is an in-process IPC channel
+ * that exists as long as the renderer does.
  */
 export function SessionSocketProvider({ children }: { children: ReactNode }) {
-  const {
-    addNotification,
-    updateTicket,
-    setAgent,
-    setCurrentBranch,
-    setAgentDiff,
-    setAcpState,
-    fetchBranches,
-    openTicket,
-    setPlanningState,
-  } = useStore();
-
-  useEffect(() => {
-    return window[BRIDGE_KEY].onEvent((event: SessionEvent) => {
-      switch (event.type) {
-        case "ticket-updated": {
-          updateTicket(event.ticket.id, event.ticket);
-          break;
-        }
-        case "agent-updated": {
-          setAgent(event.agent);
-          break;
-        }
-        case "notification": {
-          addNotification(event.notification);
-          break;
-        }
-        case "kanban-sync": {
-          useStore.setState({ tickets: event.tickets });
-          break;
-        }
-        case "branch-updated": {
-          setCurrentBranch(event.branch);
-          break;
-        }
-        case "diff-updated": {
-          setAgentDiff(event.agentId, event.diff);
-          break;
-        }
-        case "acp-state-updated": {
-          setAcpState(event.agentId, event.state);
-          break;
-        }
-        case "branches-updated": {
-          fetchBranches();
-          break;
-        }
-        case "focus-ticket": {
-          // An OS notification was clicked. Main has already focused the window; routing
-          // is ours. Same action the toast's "OPEN →" uses, so both land identically.
-          openTicket(event.ticketId);
-          break;
-        }
-        case "planning-state-updated": {
-          setPlanningState(event.state);
-          break;
-        }
-      }
-    });
-  }, [
-    addNotification,
-    updateTicket,
-    setAgent,
-    setCurrentBranch,
-    setAgentDiff,
-    setAcpState,
-    fetchBranches,
-    openTicket,
-    setPlanningState,
-  ]);
-
+  useEffect(() => window[BRIDGE_KEY].onEvent(handleEvent), []);
   return <>{children}</>;
 }

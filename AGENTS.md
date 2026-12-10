@@ -8,6 +8,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 # Development (Vite dev server + Electron, concurrently)
 npm run dev
 
+# As dev, with the Chrome DevTools Protocol on :9333 (inspect or screenshot the renderer
+# from outside the app, e.g. chrome://inspect or a CDP client)
+npm run dev:debug
+
 # Electron only (rebuilds main/preload first; renderer comes from the Vite dev server)
 npm run dev:electron
 
@@ -57,26 +61,49 @@ esbuild bundles the Electron entrypoints. Two hard consequences:
 - **`src/backend` must use Node APIs.** `src/backend/tsconfig.json` sets
   `"types": ["node"]` so incompatible runtime globals become compile errors.
 
-`src/backend` must also never import `electron` — main injects a `send` callback into
-`startBackend()`. That keeps the backend testable and Electron-agnostic.
+`src/backend` must also never import `electron` — main injects `send` and
+`pickDirectory` callbacks into `startBackend()`. That keeps the backend testable and Electron-agnostic.
 
 ## Architecture
 
-AgentForge is a Kanban board that spawns AI coding agents (Claude Code, Codex, or custom
-CLIs) in isolated git worktrees, one per ticket.
+AgentForge runs AI coding agents (Claude Code, Codex, or custom ACP agents) as **threads**
+across many repositories (**projects**), and tracks their work as **tasks**.
+Tickets do not exist: GitHub/Linear issues are only imported into threads as tasks.
+
+### Domain model
+
+- **Thread** — a conversation with one agent in one project. `mode` is `local` (the project
+  checkout) or `worktree` (`<repo>/.agentforge/worktrees/<threadId>` on `agent/<threadId>`).
+  A local thread can move to a worktree later (`ThreadService.moveToWorktree`: choose a
+  start point, optionally copy uncommitted changes, then ACP `session/fork` into the new
+  cwd so the conversation carries over). `planMode` threads are Claude-only and read-only.
+- **Task** — a checklist item in a thread: `todo` / `in_progress` / `done`, `source`
+  `user` | `agent` | `plan` | `issue`. An initiative's tasks are its milestones.
+  Moving a task to `in_progress` (`tasks.move`) prompts its agent to work on it, queued
+  behind a running turn. Moving to `done` only changes status.
 
 ### Process model
 
-1. User creates a ticket → moves it to **in-progress** in the Kanban board
-2. Frontend prompts for an agent type; calls `api.tickets.spawn(...)` → IPC `tickets.spawn`
-3. `OrchestratorService` creates a git worktree (`<repo>/.agentforge/worktrees/<ticketId>`)
-   on branch `agent/<ticketId>`, then starts the agent
-4. Agents speak **ACP** (Agent Client Protocol), not raw PTY: `claude-code` runs
-   **in-process** via `ClaudeAcpAgent`; `codex`/`custom` spawn as child processes over
-   ndJSON stdio (`AcpClientManager`). Separately, `ShellSessionManager` provides real
-   PTYs (node-pty) for the interactive worktree shell.
-5. When the agent exits cleanly → ticket auto-moves to **review**; moving a ticket to
-   **done** kills the agent and removes the worktree
+1. `threads.create` → `ThreadService` makes the worktree if asked, then
+   `ThreadSessionManager` starts the agent and sends the prompt.
+2. Agents speak **ACP** (Agent Client Protocol), not raw PTY: every agent is a child
+   process speaking ndJSON over stdio (`acpConnection.ts`, `agentProcess.ts`). `claude-code`
+   runs the bundled `claude-agent-acp` adapter (`out/electron/claude-agent-acp.js`) on
+   Electron's Node via `ELECTRON_RUN_AS_NODE`; `codex`/`custom` run the user's binary.
+3. Session start: initialize → register the `agentforge` MCP server over ACP
+   (`agentforgeTools.ts`, injected via `threadSessions.provideTools` at boot; only when the
+   agent advertises `mcpCapabilities.acp`) → fork, else `loadSession` (history replay
+   suppressed), else `newSession` → set plan mode. Claude sessions that get the server also
+   get `_meta.claudeCode.options.disallowedTools` = its native subagent tools
+   (`CLAUDE_CROSS_THREAD_TOOLS`), so delegation goes through threads instead.
+4. Tasks arrive from the MCP tools (`list_tasks`/`create_task`/`update_task`), from ACP
+   `plan` updates (`TaskService.syncPlan`), from plan-mode `ExitPlanMode`
+   (`replacePlanUnits`), from the user, and from issue imports.
+5. A turn ending sets the thread `idle`/`error` and `unread`; queued prompts are sent
+   first. Unread or errored threads are what the sidebar and Dock badge count
+   (`common/attention.ts`).
+
+`ShellSessionManager` separately provides real PTYs (node-pty) for the thread shell.
 
 ### Agent binaries are the user's, not ours
 
@@ -87,7 +114,7 @@ The user installs them like any other CLI and we resolve them from `PATH`:
 
 - `lib/which.ts` — the dependency-free PATH walk both resolvers share.
 - `CodexService.resolveBinaryPath()` — `CODEX_ACP_PATH` → PATH → null.
-- `AcpClientManager.resolveClaudePath()` — `CLAUDE_CODE_EXECUTABLE` → PATH → null. It
+- `claudeAcpChannel.resolveClaudePath()` — `CLAUDE_CODE_EXECUTABLE` → PATH → null. It
   **sets `CLAUDE_CODE_EXECUTABLE`** before constructing `ClaudeAcpAgent`, because that
   ctor takes no options: `acp-agent.js`'s `claudeCliPath()` reads the env var and, only
   if unset, falls back to resolving its own per-arch optional dep out of `node_modules` —
@@ -104,8 +131,8 @@ packaged app, so it costs dev disk only.
 ### Electron (`src/electron/`)
 
 - `main.ts` — orchestration only. Order is load-bearing: `app.setName` → register the
-  `app://` scheme as privileged → `resolveUserPath()` → `whenReady` → resolve repo →
-  `startBackend()` → `registerIpc()` → create window. `before-quit` awaits
+  `app://` scheme as privileged → `resolveUserPath()` → `whenReady` →
+  `startBackend({dataDir: userData})` → `registerIpc()` → create window. `before-quit` awaits
   `backend.shutdown()` so agents/PTYs are not orphaned. Holds a single-instance lock
   (a second instance would double-resume agents and race single-writer SQLite).
 - `preload.ts` — exposes exactly one object via `contextBridge` (`AgentForgeBridge`).
@@ -129,45 +156,78 @@ packaged app, so it costs dev disk only.
 - `resolveUserPath.ts` — a Dock/Finder launch inherits launchd's PATH
   (`/usr/bin:/bin:/usr/sbin:/sbin`), not the user's shell PATH. Resolves the real PATH
   once, before anything spawns. Without it, `git` and the agent CLIs are not found.
-- `repoRegistry.ts` — one repo at a time, remembered in `userData/repos.json`, with a
-  first-run picker. `REPO_PATH` still wins when set.
 
 ### Renderer loading
 
 Production serves the built renderer over a **custom `app://` standard scheme**
 (`protocol.handle`), never `file://`. This is not cosmetic: `file://` yields an opaque
-origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker, and
-breaks `react-router-dom`'s history API. Dev loads `http://localhost:5173` (Vite).
+origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. Dev loads `http://localhost:5173` (Vite).
 
 ### Backend (`src/backend/`)
 
-- `bootstrap.ts` — `startBackend({repoPath, send})` → `{handlers, pty, shutdown}`. Runs
-  the startup sequence (`initDb(repoPath)` → seed `remote_config` → start the git watcher
-  → resume interrupted agents). This is the only seam Electron main depends on.
+- `bootstrap.ts` — `startBackend({dataDir, send, pickDirectory})` → `{handlers, pty, shutdown}`.
+  Runs the startup sequence (`initDb(dataDir)` → watch every project's refs → mark turns
+  that were running at quit as interrupted, and watch live worktrees). This is the only seam Electron main depends on. Boot never asks for a
+  repo: projects are added from the UI (`projects.pickDirectory` → `projects.add`).
 - `ipc/handlers.ts` — implements `IpcHandlers` from the contract. Plain functions; no HTTP.
 - `ipc/broadcast.ts` — `broadcastNotification()` plus the per-session PTY scrollback ring
   (600 chunks) so a late-attaching terminal replays history.
-- `db/database.ts` — SQLite via **`node:sqlite`**. `initDb(repoPath)` is explicit and lazy:
+- `db/database.ts` — SQLite via **`node:sqlite`**. `initDb(dataDir)` is explicit and lazy:
   there must be **no filesystem or DB side effect at import time** (a packaged app's cwd is
-  `/`, so an import-time `mkdirSync` would EACCES before any code could intervene). DB lives
-  at `<repo>/.agentforge/data/agentforge.db`. Six tables: `tickets`, `agents`, `remote_config`,
-  `integration_configs`, `diff_comments`, `_migrations`.
+  `/`, so an import-time `mkdirSync` would EACCES before any code could intervene). One
+  app-scoped DB at `<userData>/agentforge.db` holds every project. Tables: `projects`,
+  `threads` (`project_id`; `chat_state` holds the serialised conversation), `tasks`
+  (`thread_id`), `diff_comments` (`thread_id`), `integration_configs` (`scope`: `''` global
+  or a project id), `_migrations`. Everything cascades from `projects`.
   - `node:sqlite` has **no** `db.query()` and **no** `db.transaction()` helpers.
     A module-level statement cache provides `q()` (a naive prepare-per-call is measurably
     slower), and `migrator.ts` hand-rolls BEGIN/COMMIT/ROLLBACK. Named params bind
     `$`-prefixed keys verbatim.
 - `services/ShellSessionManager.ts` — PTYs via **node-pty**. `onData` delivers `string`
   (already UTF-8 decoded — do not add a decoder). `onExit(sessionId, exitCode)`.
-- `services/AcpClientManager.ts` — ACP sessions; in-process for `claude-code`, child
-  process for `codex`/`custom`. Resolves codex through `codexService.resolveBinaryPath()`
-  (single source of truth: `CODEX_ACP_PATH` → PATH).
-- `services/OrchestratorService.ts` — agent lifecycle: worktree, spawn, status, broadcast.
-- `services/GitWorktreeManager.ts` — `simple-git` wrapper: worktree create/remove, diff,
-  rebase, merge-to-base.
+- `services/acpConnection.ts` — one ACP client connection (unstable SDK) plus the
+  MCP-over-ACP provider. `agentProcess.ts` — command building and spawning; resolves codex
+  through `codexService.resolveBinaryPath()` (`CODEX_ACP_PATH` → PATH).
+- `services/ThreadSessionManager.ts` — live agent sessions per thread: start/restart/fork,
+  prompt queue, interrupt, permission handling (plan-mode aware), chat state persistence.
+- `services/ThreadService.ts` — thread lifecycle: create, archive/unarchive/delete, move
+  to worktree, base branch, rebase.
+- `services/TaskService.ts` / `taskTools.ts` — task writes (each broadcasts
+  `tasks-updated`) and the `agentforge` task tools.
+- `services/threadTools.ts` — cross-thread collaboration over the same server:
+  `list_threads`, `read_thread`, `spawn_agent`, `send_message`, `wait_for_threads`,
+  `interrupt_thread`. A message is a prompt (`threadMessages.ts` frames the sender),
+  delivered by starting an idle receiver or steering its active turn. `wait_for_threads` resolves on
+  `ThreadSessionManager.whenIdle`; `turnWaits.ts` refuses a wait that would close a cycle,
+  since a waiting thread cannot finish until the threads it is waiting for finish. Plan-mode threads may read and wait but
+  not create, message or interrupt.
+- `services/ProjectService.ts` — add/update/remove projects. `gitFor(projectId)` /
+  `gitForThread(threadId)` are how handlers reach a repo: nothing assumes "the" repo.
+  Removing a project stops its threads and removes their worktrees; the repo itself is
+  untouched.
+- `services/GitWatcher.ts` — one watcher set per project (HEAD, refs) plus one per live
+  thread. `diffBase(thread)`: worktree threads diff against `baseBranch`, local threads
+  against `HEAD`. `branch-updated`/`branches-updated` carry `projectId`.
+- `services/GitWorktreeManager.ts` — `git` CLI wrapper: worktree create/remove, diff,
+  working-tree snapshot/apply and rebase.
 
 ### Frontend (`src/frontend/`)
 
-- Single Zustand store (`store/index.ts`). No React Query, no context.
+- Single Zustand store (`store/store.ts`). No router, no React Query, no context.
+- Two panes: `projects/ProjectSidebar` (projects with their threads and documents, never
+  tasks) and a content pane, chosen in `App.tsx` `Workspace`: `overview/Home` (all
+  projects: the work queue and the composer that starts threads, plans and initiatives;
+  `overview/Welcome` before the first project) or `overview/ProjectOverview` (one project:
+  Home scoped to it, or `OverviewWorkspace` once it has an initiative, with the queue, its
+  milestones and its coordinator chat). `lib/workItems.ts` decides which queue section a
+  thread is in. There is no task board. `overview/ProjectDocPage` (a document opened
+  from the sidebar), or `thread/ThreadView` (an open thread: chat as the main pane; Diff, Shell, Tasks and
+  Initiative are panels docked in a right vsplit or bottom hsplit, `thread/ThreadDock`).
+  The split layout (`store/threadLayout.ts`) is shared by all threads and persisted in
+  `localStorage`. Panels render through portals into long-lived host elements that a dock
+  adopts, so moving a panel between splits never remounts it (the shell would lose its PTY). Each pane owns its top edge through `layout/PaneBar` (an `.app-drag`
+  window drag region); there is no window-wide header. `selectProject` clears
+  `activeThreadId`, and `closeThread` returns to the selection's overview.
 - `lib/api.ts` — typed wrappers over `invoke(...)`. Keeps the same call signatures the
   old REST client had, so components are transport-agnostic.
 - `hooks/useSessionSocket.tsx` — subscribes to `SessionEvent`s and patches the store.
@@ -190,6 +250,11 @@ Backend and electron use `"types": ["node"]`.
 
 ## Code conventions
 
+- **Renderer UI follows `DESIGN.md`** (system font, 4px unit, themeable role tokens such as
+  `bg-canvas`/`text-fg-muted`, shared `btn-*`/`field`/`PaneBar` building blocks). Themes live
+  in `src/frontend/theme/` (CSS variables, xterm palette, diff theme). Read it before adding or
+  restyling a component. `scripts/check-design.ts`, run by `npm run check`, enforces its
+  mechanical rules.
 - `index.ts` files must only contain barrel exports (`export * from "./module"`). All actual
   implementation goes in a sibling file named after what it does (e.g. `store.ts`,
   `database.ts`, `registry.ts`).
@@ -211,19 +276,19 @@ Contract: `src/common/ipc.ts`. The renderer reaches it only through the preload 
 | `af:pty:subscribe`   | renderer→main | `[sessionId]` — replays scrollback, then streams         |
 | `af:pty:unsubscribe` | renderer→main | `[sessionId]`                                            |
 
-`SessionEvent` types: `ticket-updated`, `agent-updated`, `notification`, `kanban-sync`,
-`branch-updated`, `diff-updated`, `acp-state-updated`, `branches-updated`.
+`SessionEvent` types: `thread-updated`, `threads-sync`, `tasks-updated`, `chat-updated`,
+`diff-updated`, `notification`, `projects-updated`, `branch-updated`, `branches-updated`,
+`focus-thread`.
 
 ## Key env vars
 
-| Var                      | Default           | Purpose                                                        |
-| ------------------------ | ----------------- | -------------------------------------------------------------- |
-| `REPO_PATH`              | registry / picker | Repo to open; wins over the remembered registry when set       |
-| `AGENTFORGE_DEV`         | unset             | Load the renderer from the Vite dev server instead of `app://` |
-| `CLAUDE_CODE_EXECUTABLE` | PATH lookup       | Override the path to the `claude` binary                       |
-| `CODEX_ACP_PATH`         | PATH lookup       | Override the path to the `codex-acp` binary                    |
-| `LOG_LEVEL`              | `info`            | Backend log level                                              |
-| `LOG_FORMAT`             | pretty            | Set to `json` for structured logs                              |
+| Var                      | Default     | Purpose                                                        |
+| ------------------------ | ----------- | -------------------------------------------------------------- |
+| `AGENTFORGE_DEV`         | unset       | Load the renderer from the Vite dev server instead of `app://` |
+| `CLAUDE_CODE_EXECUTABLE` | PATH lookup | Override the path to the `claude` binary                       |
+| `CODEX_ACP_PATH`         | PATH lookup | Override the path to the `codex-acp` binary                    |
+| `LOG_LEVEL`              | `info`      | Backend log level                                              |
+| `LOG_FORMAT`             | pretty      | Set to `json` for structured logs                              |
 
 ## Known gaps
 

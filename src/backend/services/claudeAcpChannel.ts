@@ -1,21 +1,13 @@
 /**
- * Wiring and small parsing helpers for an in-process Claude Code ACP connection.
- *
- * Extracted so both consumers share it rather than duplicating the subtleties below:
- *   - AcpClientManager — execution agents, one per ticket, in a git worktree.
- *   - PlanningService  — a read-only planning session in the repo root, producing tickets.
- *
- * The two differ in almost everything that matters (worktree vs repo root, editing vs plan
- * mode, exit-to-review vs exit-to-tickets, and crucially how they answer permission
- * requests), so they own separate `Client` implementations. This module is the transport
- * and response-parsing logic they have in common.
+ * Launching, session options and small parsing helpers for a Claude Code ACP agent.
  */
 
-import { ClaudeAcpAgent } from "@agentclientprotocol/claude-agent-acp";
-import { AgentSideConnection } from "@agentclientprotocol/sdk";
-import type { AnyMessage, Stream } from "@agentclientprotocol/sdk";
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { join } from "node:path";
 
 import { isExecutableFile, whichSync } from "../lib/which.ts";
+import { MAX_WAIT_SECONDS } from "./turnWaits.ts";
 
 export const CLAUDE_NOT_INSTALLED_ERROR =
   "claude was not found. Set CLAUDE_CODE_EXECUTABLE to the claude binary, or install " +
@@ -34,58 +26,58 @@ export function resolveClaudePath(): string | null {
 }
 
 /**
- * Wires ClaudeAcpAgent in-process via a paired TransformStream, avoiding any
- * subprocess. Returns the client-facing Stream and the AgentSideConnection
- * reference (must be kept alive to prevent GC of its stream listeners).
+ * The adapter is bundled next to main.js by scripts/build-electron.ts. It is a separate
+ * entry because claude-agent-acp only exposes a stdio server, not an embeddable agent.
  */
-export function buildClaudeInProcessChannel(): {
-  stream: Stream;
-  agentSideConn: AgentSideConnection;
-} {
-  // ClaudeAcpAgent's ctor takes no options, so the executable can only be injected
-  // through the environment: acp-agent.js's claudeCliPath() reads
-  // CLAUDE_CODE_EXECUTABLE and, only if unset, falls back to resolving its own
-  // per-arch optional dep out of node_modules. We do not ship that dep — the user
-  // installs Claude Code — so resolve from PATH and set the var before it runs.
+const AGENT_ENTRY = join(import.meta.dirname, "claude-agent-acp.js");
+
+/**
+ * Runs the bundled claude-agent-acp adapter as a child process on Electron's own Node
+ * (`ELECTRON_RUN_AS_NODE`), so no external `node` is needed. The adapter finds the user's
+ * `claude` through CLAUDE_CODE_EXECUTABLE; its own per-arch fallback does not exist
+ * inside an asar, hence resolving from PATH here.
+ *
+ * `detached` makes the child its own process group so killProcessTree() can take down
+ * the adapter and the `claude` it spawns without touching Electron or sibling agents.
+ */
+export function spawnClaudeAcpProcess(cwd: string): ChildProcess {
   const claudePath = resolveClaudePath();
   if (!claudePath) {
     throw new Error(CLAUDE_NOT_INSTALLED_ERROR);
   }
-  process.env.CLAUDE_CODE_EXECUTABLE = claudePath;
-
-  const clientToAgent = new TransformStream<AnyMessage, AnyMessage>();
-  const agentToClient = new TransformStream<AnyMessage, AnyMessage>();
-
-  const clientStream: Stream = {
-    readable: agentToClient.readable,
-    writable: clientToAgent.writable,
-  };
-  const agentStream: Stream = {
-    readable: clientToAgent.readable,
-    writable: agentToClient.writable,
-  };
-
-  const agentSideConn = new AgentSideConnection((conn) => new ClaudeAcpAgent(conn), agentStream);
-
-  return { agentSideConn, stream: clientStream };
+  return spawn(process.execPath, [AGENT_ENTRY], {
+    cwd,
+    detached: process.platform !== "win32",
+    env: {
+      ...process.env,
+      CLAUDE_CODE_EXECUTABLE: claudePath,
+      ELECTRON_RUN_AS_NODE: "1",
+      // Claude cuts every MCP call off at a wall-clock limit (60s by default) that progress
+      // notifications do not extend, so wait_for_threads failed after a minute whatever
+      // timeout the agent asked for. A minute over the longest wait lets it answer itself.
+      MCP_TOOL_TIMEOUT: String((MAX_WAIT_SECONDS + 60) * 1000),
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
 }
 
 /**
- * Pull the first text block out of a `tool_call_update`'s content — what a tool actually
- * returned, truncated to 300 chars. Both AcpClientManager and PlanningService receive the
- * identical ACP shape here; this was previously defined only in AcpClientManager, so
- * PlanningService's own tool calls never got a resultSummary at all.
+ * Claude Code's own tools for starting and steering other agents. AgentForge replaces them
+ * with its `agentforge` MCP thread tools, so that every agent the user's agents start is a
+ * thread on the board rather than an invisible in-process subagent. `Task` is `Agent`'s
+ * former name.
  */
-export function extractResultSummary(update: {
-  content?: { type: string; content?: { type: string; text?: string } }[] | null;
-}): string | null {
-  if (!update.content) {
-    return null;
-  }
-  for (const item of update.content) {
-    if (item.type === "content" && item.content?.type === "text" && item.content.text) {
-      return item.content.text.slice(0, 300);
-    }
-  }
-  return null;
+export const CLAUDE_CROSS_THREAD_TOOLS = [
+  "Agent",
+  "Task",
+  "SendMessage",
+  "ListAgents",
+  "TeamCreate",
+  "TeamDelete",
+  "Workflow",
+];
+
+/** `_meta` for claude-agent-acp's session/new, load and fork. */
+export function claudeSessionMeta() {
+  return { claudeCode: { options: { disallowedTools: CLAUDE_CROSS_THREAD_TOOLS } } };
 }

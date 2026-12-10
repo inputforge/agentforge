@@ -1,71 +1,95 @@
 @import "tailwindcss";
-@import "@fontsource/jetbrains-mono/400.css";
-@import "@fontsource/jetbrains-mono/400-italic.css";
-@import "@fontsource/jetbrains-mono/700.css";
+
+/*
+ * Role tokens (DESIGN.md: Tokens). Values come from the active theme: theme/appearance.ts
+ * writes the `--af-*` variables on <html> before the first paint. `inline` makes utilities
+ * reference the variables, so switching theme needs no rebuild and no re-render.
+ */
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  --color-sidebar: var(--af-sidebar);
+  --color-canvas: var(--af-canvas);
+  --color-raised: var(--af-raised);
+  --color-overlay: var(--af-overlay);
+  --color-hover: color-mix(in oklab, var(--af-fg) 6%, transparent);
+  --color-selected: color-mix(in oklab, var(--af-accent) 14%, transparent);
+
+  --color-line: var(--af-line);
+  --color-line-strong: var(--af-line-strong);
+
+  --color-fg-strong: var(--af-fg-strong);
+  --color-fg: var(--af-fg);
+  --color-fg-muted: var(--af-fg-muted);
+  --color-fg-faint: var(--af-fg-faint);
+  --color-on-accent: var(--af-on-accent);
+
+  --color-accent: var(--af-accent);
+  --color-accent-hover: var(--af-accent-hover);
+  --color-accent-soft: color-mix(in oklab, var(--af-accent) 14%, transparent);
+
+  --color-running: var(--af-running);
+  --color-running-soft: color-mix(in oklab, var(--af-running) 14%, transparent);
+  --color-attention: var(--af-attention);
+  --color-attention-soft: color-mix(in oklab, var(--af-attention) 14%, transparent);
+  --color-success: var(--af-success);
+  --color-success-soft: color-mix(in oklab, var(--af-success) 14%, transparent);
+  --color-danger: var(--af-danger);
+  --color-danger-soft: color-mix(in oklab, var(--af-danger) 14%, transparent);
+
+  --shadow-*: initial;
+  --shadow-overlay: var(--af-shadow);
+}
 
 @theme {
-  /* Warm near-black palette */
-  --color-forge-black: #080706;
-  --color-forge-dark: #0f0e0c;
-  --color-forge-panel: #0f0e0c;
-  --color-forge-surface: #1a1918;
-  --color-forge-surface-bright: #201f1d;
-  --color-forge-border: #1f1e1c;
-  --color-forge-border-bright: #2e2d2b;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* Ice blue accent — brand / interactive */
-  --color-forge-accent: #67e8f9;
-  --color-forge-accent-dim: #0e3a40;
+  /*
+   * The unit (DESIGN.md: The unit). Every dimension is a whole number of these: spacing,
+   * sizes, line-heights, radii, icon sizes. Lines (1px hairlines, 2px rings and edges) and
+   * font sizes sit outside it. `npm run check` enforces this (scripts/check-design.ts).
+   */
+  --spacing: 0.25rem;
 
-  /* Semantic status colors — keep unchanged */
-  --color-forge-amber: #f59e0b;
-  --color-forge-amber-dim: #78350f;
-  --color-forge-amber-glow: #fbbf24;
-  --color-forge-green: #22c55e;
-  --color-forge-green-dim: #14532d;
-  --color-forge-blue: #3b82f6;
-  --color-forge-blue-dim: #1e3a5f;
-  --color-forge-red: #ef4444;
-  --color-forge-red-dim: #7f1d1d;
+  --radius-*: initial;
+  --radius: calc(var(--spacing) * 1);
+  --radius-lg: calc(var(--spacing) * 2);
 
-  /* Warm off-white text */
-  --color-forge-text: #ede8df;
-  --color-forge-text-dim: #8d877e;
-  --color-forge-text-bright: #f5f0e8;
-  --color-forge-text-muted: #7d776d;
+  /* Type scale: font sizes are free, line-heights land on the grid. */
+  --text-*: initial;
+  --text-xs: 0.6875rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 0.875rem;
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1rem;
+  --text-lg--line-height: 1.5rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
 
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-
-  --animate-blink: blink 1.1s step-end infinite;
   --animate-fade-in: fade-in 0.15s ease-out;
   --animate-slide-in-right: slide-in-right 0.25s ease-out;
   --animate-slide-in-bottom: slide-in-bottom 0.25s ease-out;
-  --animate-status-blink: status-blink 1.2s ease-in-out infinite;
+  --animate-status-pulse: status-pulse 1.2s ease-in-out infinite;
 
-  @keyframes blink {
+  @keyframes status-pulse {
     0%,
     100% {
       opacity: 1;
     }
     50% {
-      opacity: 0;
-    }
-  }
-
-  @keyframes status-blink {
-    0%,
-    100% {
-      opacity: 1;
-    }
-    50% {
-      opacity: 0.2;
+      opacity: 0.35;
     }
   }
 
   @keyframes fade-in {
     from {
       opacity: 0;
-      transform: translateY(6px);
+      transform: translateY(0.25rem);
     }
     to {
       opacity: 1;
@@ -97,6 +121,12 @@
     box-sizing: border-box;
   }
 
+  /* Keyboard focus: a 2px accent ring just outside the element, following its radius. */
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+
   html,
   body,
   #root {
@@ -106,44 +136,35 @@
   }
 
   body {
-    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-    background-color: #080706;
-    color: #ede8df;
+    font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: var(--color-fg);
+    font-size: var(--text-sm);
+    line-height: var(--text-sm--line-height);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
-  /* SVG grain texture overlay */
-  body::after {
-    content: "";
-    position: fixed;
-    inset: 0;
-    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)'/%3E%3C/svg%3E");
-    pointer-events: none;
-    opacity: 0.04;
-    z-index: 9999;
-  }
-
   ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+    width: 0.5rem;
+    height: 0.5rem;
   }
 
   ::-webkit-scrollbar-track {
-    background: #0e0e0e;
+    background: transparent;
   }
 
   ::-webkit-scrollbar-thumb {
-    background: #2e2d2b;
+    background: var(--color-line-strong);
+    border-radius: 0.25rem;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: #3d3a36;
+    background: var(--color-fg-faint);
   }
 
   ::selection {
-    background: #67e8f930;
-    color: #f5f0e8;
+    background: color-mix(in oklab, var(--color-accent) 30%, transparent);
   }
 }
 
@@ -175,68 +196,82 @@
     padding-left: max(1rem, env(titlebar-area-x, 0px));
   }
 
+  /* A drag region away from the traffic lights (the content pane's top bar): no inset. */
+  .app-drag {
+    -webkit-app-region: drag;
+  }
+
   /* Zero-specificity (`:where`) so component classes still win, and inherited by anything
      the title bar grows later — a button added here stays clickable by default. */
-  .app-titlebar :where(a, button, input, select, textarea, label, [role="button"]) {
+  :is(.app-titlebar, .app-drag) :where(a, button, input, select, textarea, label, [role="button"]) {
     -webkit-app-region: no-drag;
   }
 
-  .forge-panel {
-    @apply bg-forge-panel border border-forge-border;
+  .panel {
+    @apply bg-sidebar border border-line;
   }
 
-  .forge-surface {
-    @apply bg-forge-surface border border-forge-border;
+  .card {
+    @apply bg-raised border border-line rounded;
   }
 
-  .forge-btn {
-    @apply px-3 py-1 text-xs uppercase tracking-widest border font-mono transition-colors duration-100 cursor-pointer;
+  .btn-primary {
+    @apply btn border-transparent bg-accent text-on-accent not-disabled:hover:bg-accent-hover;
   }
 
-  .forge-btn-primary {
-    @apply px-3 py-1 text-xs uppercase tracking-widest border font-mono transition-colors duration-100 cursor-pointer border-forge-accent bg-forge-accent text-forge-black hover:bg-transparent hover:text-forge-accent;
+  .btn-secondary {
+    @apply btn bg-raised border-line-strong text-fg not-disabled:hover:bg-hover;
   }
 
-  .forge-btn-ghost {
-    @apply px-3 py-1 text-xs uppercase tracking-widest border font-mono transition-colors duration-100 cursor-pointer border-forge-border text-forge-text-dim hover:border-forge-text/20 hover:text-forge-text;
+  .btn-ghost {
+    @apply btn border-transparent text-fg-muted not-disabled:hover:bg-hover not-disabled:hover:text-fg;
   }
 
-  .forge-btn-danger {
-    @apply px-3 py-1 text-xs uppercase tracking-widest border font-mono transition-colors duration-100 cursor-pointer border-forge-red text-forge-red hover:bg-forge-red hover:text-forge-black;
+  .btn-danger {
+    @apply btn border-danger/40 text-danger not-disabled:hover:bg-danger-soft;
   }
 
-  .forge-input {
-    @apply bg-forge-surface border border-forge-border text-forge-text font-mono text-xs px-3 py-2 outline-none focus:border-forge-accent transition-colors w-full placeholder:text-forge-text-muted;
+  .field {
+    @apply w-full rounded bg-raised border border-line-strong text-fg text-sm px-3 py-2 outline-none transition-colors placeholder:text-fg-faint focus:border-accent;
   }
 
-  .forge-label {
-    @apply text-forge-text-dim text-xs uppercase tracking-widest;
+  /* Single-line fields are a fixed 2rem; textareas keep their padding. */
+  .field:where(input, select) {
+    @apply h-8 py-0;
   }
 
-  .status-dot {
-    @apply inline-block w-1.5 h-1.5;
+  .section-label {
+    @apply text-sm font-medium text-fg-muted;
+  }
+
+  .tag {
+    @apply inline-flex items-center gap-1 h-5 px-2 rounded text-xs font-medium whitespace-nowrap;
   }
 
   .status-dot-running {
-    @apply inline-block w-1.5 h-1.5 bg-forge-blue animate-status-blink;
+    @apply status-dot bg-running animate-status-pulse;
   }
 
   .status-dot-waiting {
-    @apply inline-block w-1.5 h-1.5 bg-forge-amber animate-status-blink;
+    @apply status-dot bg-attention;
   }
 
   .status-dot-done {
-    @apply inline-block w-1.5 h-1.5 bg-forge-green;
+    @apply status-dot bg-success;
   }
 
   .status-dot-error {
-    @apply inline-block w-1.5 h-1.5 bg-forge-red;
+    @apply status-dot bg-danger;
+  }
+
+  .status-dot-idle {
+    @apply status-dot bg-fg-faint/60;
   }
 
   /* xterm.js overrides — selectors verified against xterm v6 DOM structure.
      Zeroing the viewport scrollbar prevents xterm's programmatic scrollbar-
-     width probe from picking up our global 6px rule, which would otherwise
-     cause the terminal screen to be ~6px narrower than the container. */
+     width probe from picking up our global scrollbar rule, which would otherwise
+     make the terminal screen narrower than the container. */
   .xterm .xterm-viewport {
     background-color: transparent !important;
   }
@@ -247,7 +282,7 @@
   }
 }
 
-/* Codex panel animations */
+/* Thinking indicator while the agent has not produced output yet. */
 @keyframes thinking-pulse {
   0%,
   80%,
@@ -261,59 +296,25 @@
   }
 }
 
-@keyframes codex-glow-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 8px rgba(103, 232, 249, 0.07);
-  }
-  50% {
-    box-shadow: 0 0 20px rgba(103, 232, 249, 0.18);
-  }
-}
-
-@keyframes codex-scan {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(400%);
-  }
-}
-
-.codex-thinking-dot {
-  width: 5px;
-  height: 5px;
+.thinking-dot {
+  width: 0.25rem;
+  height: 0.25rem;
   border-radius: 50%;
-  background: var(--color-forge-amber);
+  background: var(--color-fg-faint);
   animation: thinking-pulse 1.4s ease-in-out infinite;
   flex-shrink: 0;
 }
 
-.codex-final-message {
-  animation: codex-glow-pulse 3s ease-in-out infinite;
+/* An active tab's underline, drawn as an inset shadow so it takes no layout space. */
+@utility edge-b-accent {
+  box-shadow: inset 0 -2px 0 var(--color-accent);
 }
 
-.codex-scan-bar {
-  animation: codex-scan 2s linear infinite;
+/* Shared bases for the component classes; `@utility` so components can `@apply` them. */
+@utility btn {
+  @apply inline-flex items-center justify-center gap-2 h-7 px-3 rounded border text-sm font-medium whitespace-nowrap transition-colors duration-100 cursor-pointer disabled:opacity-40 disabled:cursor-default;
 }
 
-/* Diff viewer */
-.diff-line-add {
-  background-color: rgba(34, 197, 94, 0.08);
-  color: #22c55e;
-}
-
-.diff-line-remove {
-  background-color: rgba(239, 68, 68, 0.08);
-  color: #ef4444;
-}
-
-.diff-line-context {
-  color: #8d877e;
-}
-
-.diff-chunk-header {
-  background-color: rgba(103, 232, 249, 0.06);
-  color: #67e8f9;
-  font-style: italic;
+@utility status-dot {
+  @apply inline-block size-2 flex-shrink-0 rounded-full;
 }

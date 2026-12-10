@@ -1,11 +1,8 @@
 /**
  * Native OS notifications for agent lifecycle events.
  *
- * AgentForge's whole premise is that you queue tickets and walk away: permission requests
- * are answered automatically, so agents never block on you. That only works if the app can
- * reach you when you are not looking at it — and until this module existed it could not.
- * A completion produced an in-app toast that auto-dismissed after 5s, and a death produced
- * nothing at all. The app was built for absence and only notified for presence.
+ * Agents run unattended: permission requests are answered automatically, so they never
+ * block on you. That only works if the app can reach you when you are not looking at it.
  *
  * Deliberately not on the IPC contract: `src/backend/` must never import `electron`, so the
  * backend keeps broadcasting the same `NotificationPayload` it always has, and main taps the
@@ -23,9 +20,8 @@ const log = createLogger("os-notifications");
  * Which notifications are worth interrupting the OS for.
  *
  * `agent-done` and `error` are the terminal outcomes of unattended work — the two things
- * you left the room expecting. `info` is chatter. `merge-conflict` is emitted by the
- * renderer when you click MERGE (`AgentDetailPanel`), so you are already looking at the
- * app by definition and it never reaches this module anyway.
+ * you left the room expecting. `info` is chatter. `rebase-conflict` is emitted by the
+ * renderer when you click REBASE, so you are already looking at the app.
  */
 const NOTIFIABLE: ReadonlySet<NotificationType> = new Set<NotificationType>([
   "agent-done",
@@ -33,7 +29,7 @@ const NOTIFIABLE: ReadonlySet<NotificationType> = new Set<NotificationType>([
 ]);
 
 function titleFor(type: NotificationType): string {
-  return type === "error" ? "Agent failed" : "Agent finished";
+  return type === "error" ? "Agent failed" : "Agent is waiting for you";
 }
 
 /**
@@ -51,7 +47,7 @@ function titleFor(type: NotificationType): string {
 export function notifyIfUnfocused(
   payload: NotificationPayload,
   window: BrowserWindow | null,
-  onClick: (ticketId: string) => void,
+  onClick: (threadId: string) => void,
 ): void {
   if (!NOTIFIABLE.has(payload.type)) {
     return;
@@ -69,13 +65,13 @@ export function notifyIfUnfocused(
     title: titleFor(payload.type),
   });
 
-  const { ticketId } = payload;
-  if (ticketId !== undefined) {
+  const { threadId } = payload;
+  if (threadId !== undefined) {
     notification.on("click", () => {
-      onClick(ticketId);
+      onClick(threadId);
     });
   }
 
   notification.show();
-  log.debug("shown", { hasTicket: ticketId !== undefined, type: payload.type });
+  log.debug("shown", { hasThread: threadId !== undefined, type: payload.type });
 }

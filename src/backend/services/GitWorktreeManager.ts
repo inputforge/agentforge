@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
 import { isGeneratedFile } from "../../common/generatedFiles.ts";
-import type { DiffResult, GitBranchInfo, RemoteConfig } from "../../common/types.ts";
+import type { DiffResult, GitBranchInfo } from "../../common/types.ts";
 import { errorMeta, logger } from "../lib/logger.ts";
 
 const log = logger.child("git");
@@ -28,50 +28,11 @@ async function runGit(cwd: string | undefined, args: string[]): Promise<string> 
   }
 }
 
-interface TrackedStatus {
-  conflicted: number;
-  deleted: number;
-  dirty: boolean;
-  modified: number;
-  renamed: number;
-  staged: number;
-}
-
-function parseTrackedStatus(raw: string): TrackedStatus {
-  const status: TrackedStatus = {
-    conflicted: 0,
-    deleted: 0,
-    dirty: false,
-    modified: 0,
-    renamed: 0,
-    staged: 0,
-  };
-  const entries = raw.split("\0");
-
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (entry.length < 3) {
-      continue;
-    }
-
-    const x = entry[0];
-    const y = entry[1];
-    status.dirty = true;
-    if (x !== " ") status.staged += 1;
-    if (y === "M") status.modified += 1;
-    if (x === "D" || y === "D") status.deleted += 1;
-    if (x === "R" || y === "R") status.renamed += 1;
-    if (["DD", "AU", "UD", "UA", "DU", "AA", "UU"].includes(`${x}${y}`)) {
-      status.conflicted += 1;
-    }
-
-    // Porcelain v1 -z emits the original path as a second NUL-delimited field.
-    if (["R", "C"].includes(x) || ["R", "C"].includes(y)) {
-      index += 1;
-    }
-  }
-
-  return status;
+export interface DetectedRepo {
+  localPath: string;
+  baseBranch: string;
+  /** origin's URL, or "" for a local-only repo. */
+  repoUrl: string;
 }
 
 /**
@@ -79,7 +40,7 @@ function parseTrackedStatus(raw: string): TrackedStatus {
  * Returns the repo root, current branch, and origin URL.
  * Returns null if the path is not inside a git repo.
  */
-export async function detectLocalRepo(searchPath: string): Promise<RemoteConfig | null> {
+export async function detectLocalRepo(searchPath: string): Promise<DetectedRepo | null> {
   try {
     const localPath = (await runGit(searchPath, ["rev-parse", "--show-toplevel"])).trim();
     const baseBranch = (await runGit(searchPath, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
@@ -97,6 +58,11 @@ export async function detectLocalRepo(searchPath: string): Promise<RemoteConfig 
   }
 }
 
+export interface WorkingSnapshot {
+  stash: string | null;
+  untracked: string[];
+}
+
 export class GitWorktreeManager {
   constructor(private repoPath: string) {}
 
@@ -107,7 +73,7 @@ export class GitWorktreeManager {
   async listBranches(): Promise<GitBranchInfo[]> {
     const raw = await runGit(this.repoPath, [
       "for-each-ref",
-      "--format=%(refname:short)%09%(HEAD)",
+      "--format=%(refname:lstrip=2)%09%(HEAD)",
       "refs/heads",
     ]);
     return raw
@@ -116,16 +82,36 @@ export class GitWorktreeManager {
       .map((line) => {
         const [name, marker] = line.split("\t");
         return { current: marker === "*", name };
-      })
-      .filter(({ name }) => !name.startsWith("agent/"));
+      });
   }
 
-  async clone(url: string, targetPath: string): Promise<void> {
-    const parentDir = join(targetPath, "..");
-    if (!existsSync(parentDir)) {
-      mkdirSync(parentDir, { recursive: true });
-    }
-    await runGit(undefined, ["clone", "--", url, targetPath]);
+  private async hasLocalBranch(branch: string): Promise<boolean> {
+    const ref = `refs/heads/${branch}`;
+    const refs = await runGit(this.repoPath, ["for-each-ref", "--format=%(refname)", ref]);
+    return refs.split("\n").includes(ref);
+  }
+
+  /** Keep named refs live and pin checkout-relative expressions to a commit. */
+  async resolveWorktreeBase(startPoint: string): Promise<{ commit: string; base: string }> {
+    const commit = (
+      await runGit(this.repoPath, [
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        `${startPoint}^{commit}`,
+      ])
+    ).trim();
+    const ref = (
+      await runGit(this.repoPath, [
+        "rev-parse",
+        "--symbolic-full-name",
+        "--verify",
+        "--end-of-options",
+        startPoint,
+      ])
+    ).trim();
+    const base = ref.startsWith("refs/") ? ref.replace(/^refs\/heads\//, "") : commit;
+    return { base, commit };
   }
 
   async pull(baseBranch: string): Promise<void> {
@@ -134,16 +120,12 @@ export class GitWorktreeManager {
     await runGit(this.repoPath, ["pull", "--ff-only", "origin", baseBranch]);
   }
 
-  async push(branch: string): Promise<void> {
-    await runGit(this.repoPath, ["push", "--set-upstream", "origin", branch]);
-  }
-
   async createWorktree(
-    ticketId: string,
+    threadId: string,
     baseBranch: string,
   ): Promise<{ worktreePath: string; branch: string }> {
-    const branch = `agent/${ticketId}`;
-    const worktreePath = join(this.repoPath, ".agentforge/worktrees", ticketId);
+    const branch = `agent/${threadId}`;
+    const worktreePath = join(this.repoPath, ".agentforge/worktrees", threadId);
 
     if (!existsSync(join(this.repoPath, ".agentforge/worktrees"))) {
       mkdirSync(join(this.repoPath, ".agentforge/worktrees"), {
@@ -151,30 +133,38 @@ export class GitWorktreeManager {
       });
     }
 
-    // Worktree already registered and directory exists — reuse it
     if (existsSync(worktreePath)) {
-      log.debug("reusing existing worktree", {
-        branch,
-        ticketId,
-        worktreePath,
-      });
+      const checkout = await runGit(worktreePath, ["rev-parse", "--show-toplevel"]);
+      const head = await runGit(worktreePath, ["symbolic-ref", "-q", "HEAD"]);
+      const commonDir = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+      const [projectGit, worktreeGit] = await Promise.all([
+        runGit(this.repoPath, commonDir),
+        runGit(worktreePath, commonDir),
+      ]);
+      if (
+        realpathSync(checkout.trim()) !== realpathSync(worktreePath) ||
+        head.trim() !== `refs/heads/${branch}` ||
+        realpathSync(projectGit.trim()) !== realpathSync(worktreeGit.trim())
+      ) {
+        throw new Error(`Worktree path is occupied by a different checkout: ${worktreePath}`);
+      }
       return { branch, worktreePath };
     }
 
-    try {
-      // Create the agent branch from the selected base branch, not whatever
-      // happens to be checked out in the main worktree.
-      await runGit(this.repoPath, ["worktree", "add", "-b", branch, worktreePath, baseBranch]);
-      log.info("worktree created", { branch, ticketId, worktreePath });
-    } catch {
-      // Branch already exists (e.g. agent restarted after exit) — check it out without -b
-      await runGit(this.repoPath, ["worktree", "add", worktreePath, branch]);
-      log.info("worktree created from existing branch", {
+    if (await this.hasLocalBranch(branch)) {
+      await runGit(this.repoPath, ["worktree", "add", "--", worktreePath, branch]);
+    } else {
+      await runGit(this.repoPath, [
+        "worktree",
+        "add",
+        "-b",
         branch,
-        ticketId,
+        "--",
         worktreePath,
-      });
+        baseBranch,
+      ]);
     }
+    log.info("worktree created", { branch, threadId, worktreePath });
 
     return { branch, worktreePath };
   }
@@ -221,12 +211,38 @@ export class GitWorktreeManager {
     return result;
   }
 
-  async commitWorktree(worktreePath: string, message: string): Promise<void> {
-    log.debug("staging all changes", { worktreePath });
-    await runGit(worktreePath, ["add", "-A"]);
-    log.debug("committing", { message, worktreePath });
-    await runGit(worktreePath, ["commit", "--allow-empty", "-m", message]);
-    log.info("commit complete", { message, worktreePath });
+  /**
+   * Capture this checkout's uncommitted work without touching it: tracked changes as a
+   * dangling stash commit (`stash create` writes no ref and leaves the tree alone), plus the
+   * list of untracked, non-ignored files.
+   */
+  async snapshotChanges(): Promise<WorkingSnapshot> {
+    const stash = (await runGit(this.repoPath, ["stash", "create"])).trim() || null;
+    const untracked = (
+      await runGit(this.repoPath, ["ls-files", "--others", "--exclude-standard", "-z"])
+    )
+      .split("\0")
+      .filter(Boolean);
+    return {
+      stash,
+      untracked: untracked.filter((file) => !file.startsWith(".agentforge/worktrees/")),
+    };
+  }
+
+  /** Replay a snapshot taken from this repo into one of its worktrees. */
+  async applySnapshot(worktreePath: string, snapshot: WorkingSnapshot): Promise<void> {
+    if (snapshot.stash) {
+      await runGit(worktreePath, ["stash", "apply", snapshot.stash]);
+    }
+    for (const file of snapshot.untracked) {
+      cpSync(join(this.repoPath, file), join(worktreePath, file), { recursive: true });
+    }
+  }
+
+  async hasUncommittedChanges(worktreePath: string): Promise<boolean> {
+    return (
+      (await runGit(worktreePath, ["status", "--porcelain=v1", "--untracked-files=normal"])) !== ""
+    );
   }
 
   async rebase(
@@ -267,83 +283,6 @@ export class GitWorktreeManager {
         ...errorMeta(error),
       });
       throw error;
-    }
-  }
-
-  private async findWorktreeForBranch(branch: string): Promise<string | null> {
-    const raw = await runGit(this.repoPath, ["worktree", "list", "--porcelain"]);
-    const entries = raw.trim().split(/\n\n+/);
-    for (const entry of entries) {
-      const pathMatch = entry.match(/^worktree (.+)$/m);
-      const branchMatch = entry.match(/^branch refs\/heads\/(.+)$/m);
-      if (pathMatch && branchMatch && branchMatch[1] === branch) {
-        return pathMatch[1];
-      }
-    }
-    return null;
-  }
-
-  async mergeToBase(
-    worktreePath: string,
-    branch: string,
-    baseBranch: string,
-  ): Promise<{ success: boolean; conflicted: boolean; error?: string }> {
-    log.info("mergeToBase started", { baseBranch, branch, worktreePath });
-
-    // Refuse if the main worktree has staged or unstaged tracked-file changes
-    const status = parseTrackedStatus(
-      await runGit(this.repoPath, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]),
-    );
-    if (status.dirty) {
-      log.warn("merge blocked: main worktree has dirty tracked files", {
-        branch,
-        conflicted: status.conflicted,
-        deleted: status.deleted,
-        modified: status.modified,
-        renamed: status.renamed,
-        staged: status.staged,
-      });
-      return {
-        conflicted: false,
-        error: "Working tree has uncommitted changes — commit or stash before merging",
-        success: false,
-      };
-    }
-
-    // Rebase agent branch onto local base branch for linear history
-    const rebaseResult = await this.rebase(worktreePath, baseBranch);
-    if (!rebaseResult.success) {
-      return { conflicted: true, success: false };
-    }
-
-    try {
-      // Find which worktree (if any) has baseBranch checked out.
-      const checkedOutAt = await this.findWorktreeForBranch(baseBranch);
-      if (checkedOutAt) {
-        // baseBranch is live in a worktree — run ff-merge there directly.
-        log.debug("base branch checked out in worktree, running ff-merge there", {
-          baseBranch,
-          branch,
-          checkedOutAt,
-        });
-        await runGit(checkedOutAt, ["merge", "--ff-only", branch]);
-      } else {
-        // baseBranch is not checked out anywhere — safe to update ref via fetch.
-        log.debug("fast-forward updating base branch ref via fetch", {
-          baseBranch,
-          branch,
-        });
-        await runGit(this.repoPath, ["fetch", ".", `${branch}:${baseBranch}`]);
-      }
-      log.info("fast-forward merge complete", { baseBranch, branch });
-      return { conflicted: false, success: true };
-    } catch (error) {
-      log.error("fast-forward merge failed", {
-        baseBranch,
-        branch,
-        ...errorMeta(error),
-      });
-      return { conflicted: false, error: String(error), success: false };
     }
   }
 }

@@ -1,6 +1,7 @@
 # AgentForge
 
-A Kanban board that spawns AI coding agents (Claude Code, Codex, or any CLI) in isolated git worktrees — one agent per ticket.
+Run AI coding agents (Claude Code, Codex, or any ACP agent) as conversations — **threads** —
+across all your repositories, and track their work as **tasks** on one board.
 
 ## Getting started
 
@@ -9,7 +10,7 @@ npm install
 npm run dev
 ```
 
-An AgentForge window opens. On first run it asks you to pick a git repository.
+An AgentForge window opens. Add a repository from the **PROJECTS** sidebar.
 
 ### Prerequisites
 
@@ -19,37 +20,34 @@ An AgentForge window opens. On first run it asks you to pick a git repository.
   - **Claude Code** → `claude`
   - **Codex** → `codex-acp` (`npm install -g @zed-industries/codex-acp`)
 
+## Concepts
+
+- **Project** — a git repository. Select one in the sidebar, or **ALL PROJECTS**.
+- **Thread** — a chat with an agent in one project. It runs either **local** (in the
+  project checkout) or in a **new worktree** on its own branch. A local thread can be moved
+  to a worktree later; its conversation and uncommitted changes go with it.
+- **Task** — a checklist item inside a thread. Tasks come from the agent (via the
+  `agentforge` MCP tools or its native plan), from you, or from imported GitHub/Linear issues.
+
 ## Usage
 
-### 1. Connect your repository
+1. **Start a thread.** Click **NEW THREAD**, write a prompt, pick the agent and where it
+   works. Check **PLAN MODE** (Claude) for a read-only thread whose plan becomes tasks.
+2. **Follow the work.** **ALL PROJECTS** opens the work overview: threads that need you,
+   threads running, and every task. Selecting a project opens its overview: checkout
+   details (pull, terminal), its threads, and their tasks. Tasks sit in **TODO**,
+   **IN PROGRESS** or **DONE**. Dragging a task to **IN PROGRESS** tells its agent to work on
+   it (queued if the agent is busy); dragging to **DONE** just marks it done.
+3. **Open a thread.** Click a task, a thread row, or a thread in the sidebar. It fills the
+   content pane with its chat. **DIFF** (comment on lines and submit a review to the agent),
+   **SHELL** and **TASKS** open as panels in a split to the right of the chat or below it;
+   move a panel between splits from its tab bar and drag the divider to resize. The layout
+   is remembered.
+4. **Ship it.** Review and commit the work, then use your usual Git or pull request workflow.
+   Archive the thread when you are finished with it.
 
-On first run AgentForge opens a folder picker; choose the repository you want agents to work in. It remembers your choice, and `REPO_PATH` overrides it when set. The header shows the active repo URL and current branch once detected.
-
-### 2. Create a ticket
-
-Click **+ TICKET** in the header and describe the task. The first line becomes the ticket title automatically. Check **Start now** to immediately move the ticket to **In Progress**.
-
-### 3. Launch an agent
-
-Drag the ticket to **IN PROGRESS** (or click it). A launcher panel opens — pick an agent:
-
-| Agent      | Command used                            |
-| ---------- | --------------------------------------- |
-| **Claude** | `claude --dangerously-skip-permissions` |
-| **Codex**  | `codex`                                 |
-| **Custom** | Any CLI you type in                     |
-
-AgentForge creates an isolated git worktree and branch (`agent/<ticketId>`) and spawns the agent inside it.
-
-### 4. Watch and interact
-
-The panel shows a live terminal on the left and a diff view on the right. You can type directly in the terminal if the agent needs input. If the agent exits with an error, a **RELAUNCH** button appears to restart it in the same worktree.
-
-### 5. Review and merge
-
-When the agent finishes, the ticket moves to **REVIEW** automatically. Click **MERGE TO MAIN** to rebase the agent branch onto your base branch. On success the ticket moves to **DONE** and the worktree is cleaned up.
-
-You can also drag tickets between columns manually at any point, **KILL** a running agent to stop it, or open the built-in **TERMINAL** (header) for a shell in the configured repository.
+Threads waiting on you (finished or failed since you last looked) are highlighted and
+counted on the Dock badge.
 
 ## Commands
 
@@ -65,11 +63,11 @@ npm run package:dir   # unsigned .app for local testing
 
 ## Configuration
 
-| Environment variable | Default           | Purpose                                              |
-| -------------------- | ----------------- | ---------------------------------------------------- |
-| `REPO_PATH`          | registry / picker | Git repo for agents to work in; overrides the picker |
-| `CODEX_ACP_PATH`     | PATH lookup       | Path to the `codex-acp` binary                       |
-| `LOG_LEVEL`          | `info`            | Backend log level                                    |
+| Environment variable     | Default     | Purpose                        |
+| ------------------------ | ----------- | ------------------------------ |
+| `CLAUDE_CODE_EXECUTABLE` | PATH lookup | Path to the `claude` binary    |
+| `CODEX_ACP_PATH`         | PATH lookup | Path to the `codex-acp` binary |
+| `LOG_LEVEL`              | `info`      | Backend log level              |
 
 ## Stack
 
@@ -79,7 +77,6 @@ npm run package:dir   # unsigned .app for local testing
 | Transport | Electron IPC — no HTTP server, no WebSocket          |
 | Backend   | TypeScript in Electron's main process                |
 | Database  | SQLite (`node:sqlite`)                               |
-| Frontend  | React 18, Zustand, Tailwind CSS v4                   |
+| Frontend  | React, Zustand, Tailwind CSS v4                      |
 | Terminal  | xterm.js + node-pty                                  |
-| Agents    | ACP (Agent Client Protocol)                          |
-| Git       | simple-git (worktrees)                               |
+| Agents    | ACP (Agent Client Protocol), tasks via MCP-over-ACP  |

@@ -12,7 +12,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { killProcessTree } from "./AcpClientManager.ts";
+import { killProcessTree } from "./agentProcess.ts";
 
 function isAlive(pid: number): boolean {
   try {

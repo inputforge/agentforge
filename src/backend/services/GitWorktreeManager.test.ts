@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +18,7 @@ function createRepo(): string {
   git(repo, "config", "user.name", "AgentForge Test");
   writeFileSync(join(repo, "tracked.txt"), "initial\n");
   git(repo, "add", "-A");
-  git(repo, "commit", "-q", "-m", "initial");
+  git(repo, "commit", "--no-gpg-sign", "-q", "-m", "initial");
   return repo;
 }
 
@@ -31,7 +31,7 @@ describe("GitWorktreeManager", () => {
     }
   });
 
-  it("detects a repository from a nested directory and lists user branches", async () => {
+  it("detects a repository from a nested directory and lists all local branches", async () => {
     const repo = createRepo();
     tempDirs.push(repo);
     const nested = join(repo, "nested", "directory");
@@ -48,34 +48,42 @@ describe("GitWorktreeManager", () => {
     const manager = new GitWorktreeManager(repo);
     await expect(manager.currentBranch()).resolves.toBe("main");
     await expect(manager.listBranches()).resolves.toEqual([
+      { current: false, name: "agent/internal" },
       { current: false, name: "feature" },
       { current: true, name: "main" },
     ]);
   });
 
-  it("blocks tracked changes but ignores untracked files when merging", async () => {
+  it("resolves remote refs and relative commits to worktree bases", async () => {
     const repo = createRepo();
     tempDirs.push(repo);
     const manager = new GitWorktreeManager(repo);
-    const { branch, worktreePath } = await manager.createWorktree("ticket", "main");
-
-    writeFileSync(join(worktreePath, "agent.txt"), "agent change\n");
-    await manager.commitWorktree(worktreePath, "agent change");
-
-    writeFileSync(join(repo, "tracked.txt"), "dirty\n");
-    await expect(manager.mergeToBase(worktreePath, branch, "main")).resolves.toMatchObject({
-      conflicted: false,
-      error: "Working tree has uncommitted changes — commit or stash before merging",
-      success: false,
+    const initial = git(repo, "rev-parse", "HEAD");
+    git(repo, "update-ref", "refs/remotes/origin/main", initial);
+    git(repo, "commit", "--no-gpg-sign", "--allow-empty", "-qm", "second");
+    await expect(manager.resolveWorktreeBase("origin/main")).resolves.toEqual({
+      base: "refs/remotes/origin/main",
+      commit: initial,
     });
-
-    writeFileSync(join(repo, "tracked.txt"), "initial\n");
-    writeFileSync(join(repo, "untracked.txt"), "keep me\n");
-    await expect(manager.mergeToBase(worktreePath, branch, "main")).resolves.toEqual({
-      conflicted: false,
-      success: true,
+    await expect(manager.resolveWorktreeBase("HEAD~1")).resolves.toEqual({
+      base: initial,
+      commit: initial,
     });
-    expect(readFileSync(join(repo, "agent.txt"), "utf8")).toBe("agent change\n");
-    expect(readFileSync(join(repo, "untracked.txt"), "utf8")).toBe("keep me\n");
+    const { worktreePath } = await manager.createWorktree("from-ref", initial);
+    expect(git(worktreePath, "rev-parse", "HEAD")).toBe(initial);
+    await expect(manager.createWorktree("invalid", "missing-ref")).rejects.toThrow("missing-ref");
+  });
+
+  it("checks existing checkout identity and skips managed worktrees in snapshots", async () => {
+    const repo = createRepo();
+    tempDirs.push(repo);
+    const manager = new GitWorktreeManager(repo);
+    const worktree = await manager.createWorktree("existing", "main");
+    await expect(manager.createWorktree("existing", "main")).resolves.toEqual(worktree);
+    const occupied = join(repo, ".agentforge", "worktrees", "occupied");
+    mkdirSync(occupied);
+    writeFileSync(join(repo, "keep.txt"), "keep\n");
+    await expect(manager.createWorktree("occupied", "main")).rejects.toThrow("different checkout");
+    await expect(manager.snapshotChanges()).resolves.toMatchObject({ untracked: ["keep.txt"] });
   });
 });

@@ -4,94 +4,76 @@ import type { LucideIcon } from "lucide-react";
 import { useCallback } from "react";
 
 import { useStore } from "../store";
+import { IconButton } from "./layout/IconButton";
 import type { AppNotification, NotificationType } from "../types";
 
-const TYPE_META: Record<NotificationType, { Icon: LucideIcon; color: string; iconColor: string }> =
-  {
-    "agent-done": {
-      Icon: CheckCircle2,
-      color: "border-forge-green",
-      iconColor: "text-forge-green",
-    },
-    error: {
-      Icon: AlertCircle,
-      color: "border-forge-red",
-      iconColor: "text-forge-red",
-    },
-    info: {
-      Icon: Info,
-      color: "border-forge-blue",
-      iconColor: "text-forge-blue",
-    },
-    "merge-conflict": {
-      Icon: AlertTriangle,
-      color: "border-forge-red",
-      iconColor: "text-forge-red",
-    },
-  };
+const TYPE_META: Record<NotificationType, { Icon: LucideIcon; iconColor: string }> = {
+  "agent-done": {
+    Icon: CheckCircle2,
+    iconColor: "text-success",
+  },
+  error: {
+    Icon: AlertCircle,
+    iconColor: "text-danger",
+  },
+  info: {
+    Icon: Info,
+    iconColor: "text-running",
+  },
+  "rebase-conflict": {
+    Icon: AlertTriangle,
+    iconColor: "text-danger",
+  },
+};
 
 interface NotificationItemProps {
   n: AppNotification;
   onDismiss: (id: string) => void;
-  onOpenTicket: (ticketId: string, notifId: string) => void;
+  onOpenThread: (threadId: string, notifId: string) => void;
 }
 
-function NotificationItem({ n, onDismiss, onOpenTicket }: NotificationItemProps) {
+function NotificationItem({ n, onDismiss, onOpenThread }: NotificationItemProps) {
   const meta = TYPE_META[n.type];
 
   const handleDismiss = useCallback(() => onDismiss(n.id), [n.id, onDismiss]);
-  const handleOpenTicket = useCallback(
-    () => onOpenTicket(n.ticketId!, n.id),
-    [n.id, n.ticketId, onOpenTicket],
+  const handleOpenThread = useCallback(
+    () => onOpenThread(n.threadId!, n.id),
+    [n.id, n.threadId, onOpenThread],
   );
 
   return (
-    <div
-      className={clsx(
-        "forge-panel flex items-start gap-3 p-3 animate-fade-in",
-        "border-l-2",
-        meta.color,
-      )}
-    >
+    <div className="flex items-start gap-3 rounded-lg border border-line bg-overlay p-3 shadow-overlay animate-fade-in">
       <meta.Icon
-        size={14}
-        className={clsx("flex-shrink-0 mt-0.5", meta.iconColor)}
+        size={16}
+        className={clsx("flex-shrink-0 mt-1", meta.iconColor)}
         strokeWidth={1.5}
       />
       <div className="flex-1 min-w-0">
-        <p className="text-forge-text text-xs leading-relaxed">{n.message}</p>
-        {(n.agentId || n.ticketId) && (
-          <div className="flex gap-2 mt-1.5">
-            {n.ticketId && (
-              <button
-                className="text-forge-accent text-xs uppercase tracking-widest hover:underline"
-                onClick={handleOpenTicket}
-              >
-                OPEN →
-              </button>
-            )}
+        <p className="text-fg text-sm">{n.message}</p>
+        {n.threadId && (
+          <div className="flex gap-2 mt-2">
+            <button className="text-accent text-sm hover:underline" onClick={handleOpenThread}>
+              Open →
+            </button>
           </div>
         )}
       </div>
-      <button
-        className="text-forge-text-muted hover:text-forge-text flex-shrink-0"
-        onClick={handleDismiss}
-      >
-        <X size={13} />
-      </button>
+      <IconButton icon={X} label="Dismiss" onClick={handleDismiss} />
     </div>
   );
 }
 
 export function NotificationToast() {
-  const { notifications, dismissNotification, openTicket } = useStore();
+  const notifications = useStore((s) => s.notifications);
+  const dismissNotification = useStore((s) => s.dismissNotification);
+  const openThread = useStore((s) => s.openThread);
 
-  const handleOpenTicket = useCallback(
-    (ticketId: string, notifId: string) => {
-      openTicket(ticketId);
+  const handleOpenThread = useCallback(
+    (threadId: string, notifId: string) => {
+      openThread(threadId);
       dismissNotification(notifId);
     },
-    [openTicket, dismissNotification],
+    [openThread, dismissNotification],
   );
 
   if (notifications.length === 0) {
@@ -105,7 +87,7 @@ export function NotificationToast() {
           key={n.id}
           n={n}
           onDismiss={dismissNotification}
-          onOpenTicket={handleOpenTicket}
+          onOpenThread={handleOpenThread}
         />
       ))}
     </div>

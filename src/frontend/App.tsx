@@ -1,72 +1,114 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Route, Routes, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { ArrowLeft } from "lucide-react";
 
 import { ArchiveDrawer } from "./components/ArchiveDrawer";
-import { CreateTicketModal } from "./components/CreateTicketModal";
-import { IntegrationsModal } from "./components/IntegrationsModal";
-import { KanbanBoard } from "./components/kanban-board/KanbanBoard";
-import { Header } from "./components/layout/Header";
-import { TicketListView } from "./components/list-view/TicketListView";
+import { IconButton } from "./components/layout/IconButton";
+import { PaneBar, PaneHeading, PaneTitle } from "./components/layout/PaneBar";
 import { NotificationToast } from "./components/NotificationToast";
+import { ProjectSidebar } from "./components/projects/ProjectSidebar";
+import { SettingsPage } from "./components/settings/SettingsPage";
 import { ShellTerminal } from "./components/ShellTerminal";
+import { NewThreadPage } from "./components/thread/NewThreadPage";
+import { ThreadView } from "./components/thread/ThreadView";
+import { ProjectDocPage } from "./components/overview/ProjectDocPage";
+import { ProjectOverview } from "./components/overview/ProjectOverview";
+import { Home } from "./components/overview/Home";
+import { Welcome } from "./components/overview/Welcome";
 import { SessionSocketProvider } from "./hooks/useSessionSocket";
-import { AgentPage } from "./pages/AgentPage";
-import { PlanningPage } from "./pages/PlanningPage";
-import { registerNavigate, useStore } from "./store";
+import { selectSelectedProject, useStore } from "./store";
 
-function NavigateFnRegistrar() {
-  const navigate = useNavigate();
-  useEffect(() => {
-    registerNavigate(navigate);
-  }, [navigate]);
-  return null;
-}
+/** The content pane: a thread, a new-thread form, or the selection's overview. */
+function Workspace() {
+  const loaded = useStore((s) => s.projectsLoaded && s.threadsLoaded);
+  const hasProjects = useStore((s) => s.projects.length > 0);
+  const project = useStore(selectSelectedProject);
+  const threadOpen = useStore((s) => s.activeThreadId !== null);
+  const activeDocId = useStore((s) => s.activeDocId);
+  const newThreadPreset = useStore((s) => s.newThreadPreset);
+  const closeNewThread = useStore((s) => s.closeNewThread);
 
-function KanbanPage() {
-  const [integrationsOpen, setIntegrationsOpen] = useState(false);
-  const { isArchiveOpen, openArchive, closeArchive, viewMode } = useStore();
-  const openIntegrations = useCallback(() => setIntegrationsOpen(true), []);
-  const closeIntegrations = useCallback(() => setIntegrationsOpen(false), []);
-
-  return (
-    <div className="h-full flex flex-col bg-forge-black overflow-hidden">
-      <Header onOpenIntegrations={openIntegrations} onOpenArchive={openArchive} />
-      <main className="flex-1 overflow-hidden">
-        {viewMode === "list" ? <TicketListView /> : <KanbanBoard />}
-      </main>
-      <CreateTicketModal />
-      <IntegrationsModal open={integrationsOpen} onClose={closeIntegrations} />
-      {isArchiveOpen && <ArchiveDrawer onClose={closeArchive} />}
-    </div>
-  );
+  if (!loaded) {
+    return null;
+  }
+  if (newThreadPreset) {
+    const { projectId, planMode, prompt } = newThreadPreset;
+    return (
+      <div className="flex flex-col h-full">
+        <PaneBar>
+          <PaneTitle>
+            <IconButton icon={ArrowLeft} label="Back" onClick={closeNewThread} />
+            <PaneHeading>New thread</PaneHeading>
+          </PaneTitle>
+        </PaneBar>
+        <div className="flex-1 min-h-0">
+          <NewThreadPage
+            key={JSON.stringify([projectId, planMode, prompt])}
+            preset={newThreadPreset}
+          />
+        </div>
+      </div>
+    );
+  }
+  if (!hasProjects) {
+    return (
+      <Home>
+        <Welcome />
+      </Home>
+    );
+  }
+  if (threadOpen) {
+    return <ThreadView />;
+  }
+  if (project && activeDocId) {
+    return <ProjectDocPage key={activeDocId} project={project} docId={activeDocId} />;
+  }
+  return project ? <ProjectOverview key={project.id} project={project} /> : <Home />;
 }
 
 export function App() {
-  const { fetchTickets, fetchBranches, isShellOpen, closeShell } = useStore();
+  const fetchAll = useStore((s) => s.fetchAll);
+  const shellProjectId = useStore((s) => s.shellProjectId);
+  const closeShell = useStore((s) => s.closeShell);
+  const isArchiveOpen = useStore((s) => s.isArchiveOpen);
+  const openArchive = useStore((s) => s.openArchive);
+  const closeArchive = useStore((s) => s.closeArchive);
+  const isSettingsOpen = useStore((s) => s.isSettingsOpen);
+  const closeSettings = useStore((s) => s.closeSettings);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const restoreSettingsFocus = useRef(false);
+  const handleOpenArchive = useCallback(() => void openArchive(), [openArchive]);
+  const handleCloseSettings = useCallback(() => {
+    restoreSettingsFocus.current = true;
+    closeSettings();
+  }, [closeSettings]);
+
+  useLayoutEffect(() => {
+    if (!isSettingsOpen && restoreSettingsFocus.current) {
+      restoreSettingsFocus.current = false;
+      settingsButton.current?.focus();
+    }
+  }, [isSettingsOpen]);
 
   useEffect(() => {
-    fetchTickets();
-    fetchBranches();
-  }, [fetchTickets, fetchBranches]);
-
-  const kanbanElement = useMemo(() => <KanbanPage />, []);
-  const agentElement = useMemo(() => <AgentPage />, []);
-  const planningElement = useMemo(() => <PlanningPage />, []);
+    void fetchAll();
+  }, [fetchAll]);
 
   return (
     <SessionSocketProvider>
-      <NavigateFnRegistrar />
-      <Routes>
-        <Route path="/" element={kanbanElement} />
-        <Route path="/agent/:ticketId" element={agentElement} />
-        <Route path="/plan" element={planningElement} />
-      </Routes>
-      {/* Rendered here, not inside KanbanPage: ShellTerminal holds a live PTY that is
-          killed on unmount. If it only rendered on the "/" route, navigating to an
-          agent or the planning route — including via an OS notification's deep link —
-          would silently kill an open shell. It is a viewport-fixed overlay (see its own
-          `fixed bottom-0` styling), so rendering it here works unchanged over any route. */}
-      {isShellOpen && <ShellTerminal onClose={closeShell} />}
+      {/* Two panes, each owning its top edge: no window-wide header. */}
+      <div className="relative h-full flex bg-canvas overflow-hidden">
+        <div inert={isSettingsOpen} className="flex min-w-0 flex-1">
+          <ProjectSidebar settingsButton={settingsButton} onOpenArchive={handleOpenArchive} />
+          <main className="flex-1 min-w-0 overflow-hidden">
+            <Workspace />
+          </main>
+        </div>
+        {isSettingsOpen && <SettingsPage onClose={handleCloseSettings} />}
+      </div>
+      {isArchiveOpen && <ArchiveDrawer onClose={closeArchive} />}
+      {shellProjectId && (
+        <ShellTerminal key={shellProjectId} projectId={shellProjectId} onClose={closeShell} />
+      )}
       <NotificationToast />
     </SessionSocketProvider>
   );

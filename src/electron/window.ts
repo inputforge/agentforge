@@ -29,7 +29,7 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 
-import { app, BrowserWindow, protocol, session, shell } from "electron";
+import { app, BrowserWindow, nativeTheme, protocol, session, shell } from "electron";
 
 import { createLogger } from "./logger.ts";
 import { MIN_SIZE, restoreWindowState, trackWindowState } from "./windowState.ts";
@@ -279,12 +279,9 @@ export function cspFor(dev: boolean): string {
     "style-src 'self' 'unsafe-inline'",
     // data: for inline SVG icons, blob: for generated images.
     "img-src 'self' data: blob:",
-    // 'self' for the emitted .woff2 files; data: because Vite inlines every font
-    // subset under assetsInlineLimit (4096B) directly into the CSS as a
-    // `data:font/woff2;base64,…` URI. Verified in the real build: 8 of the 36
-    // @fontsource subsets are inlined, and `font-src 'self'` alone silently blocks
-    // all 8 — the app renders in a fallback font with only a console error to show
-    // for it. No remote font origin either way.
+    // The UI uses system fonts and bundles none. 'self' and data: cover any font a
+    // dependency emits: Vite inlines files under assetsInlineLimit (4096B) as data:
+    // URIs, which `font-src 'self'` alone would silently block. No remote origin.
     "font-src 'self' data:",
     dev ? "connect-src 'self' ws://localhost:5173 http://localhost:5173" : "connect-src 'self'",
     // blob: — bundlers emit blob workers for some chunk shapes.
@@ -393,7 +390,9 @@ export function createWindow(): BrowserWindow {
   const state = restoreWindowState();
 
   const window = new BrowserWindow({
-    backgroundColor: "#0a0a0a",
+    // Shown before the renderer paints. The theme is a renderer preference main cannot
+    // read, so match the OS scheme with the default theme's canvas.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#151413" : "#fbfaf8",
     // Restored, not hardcoded — and already validated against the current displays, so
     // these coordinates are known to be on screen. See windowState.ts.
     ...state.bounds,
@@ -464,7 +463,7 @@ export function createWindow(): BrowserWindow {
   } else {
     // Load the origin ROOT, not `/index.html`. The protocol handler serves index.html
     // for either, but the URL becomes the router's location: `/index.html` matches no
-    // <Route> (they are `/` and `/agent/:ticketId`), so the app renders a blank window.
+    // <Route> (they are `/` and `/thread/:threadId`), so the app renders a blank window.
     void window.loadURL(`${APP_ORIGIN}/`);
   }
 

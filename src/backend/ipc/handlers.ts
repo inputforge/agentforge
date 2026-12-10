@@ -11,40 +11,36 @@ import { randomUUID } from "node:crypto";
 
 import { z } from "zod";
 
-import type { AgentTypeArg, IntegrationProvider, IpcHandlers } from "../../common/ipc.ts";
-import type {
-  Agent,
-  AgentType,
-  DiffComment,
-  IntegrationConfig,
-  RemoteConfig,
-  Ticket,
-  TicketStatus,
-} from "../../common/types.ts";
+import type { IntegrationProvider, IpcHandlers } from "../../common/ipc.ts";
+import type { DiffComment, IntegrationConfig, PromptAttachment } from "../../common/types.ts";
 import {
-  agentStmts,
   diffCommentStmts,
+  GLOBAL_SCOPE,
   integrationStmts,
-  planningStmts,
-  remoteStmts,
-  ticketDependencyStmts,
-  ticketStmts,
+  projectStmts,
+  taskStmts,
+  threadStmts,
 } from "../db/index.ts";
-import { parsePlan } from "../../common/planParse.ts";
 import { errorMeta, logger } from "../lib/logger.ts";
-import { acpClientManager } from "../services/AcpClientManager.ts";
-import { planningService } from "../services/PlanningService.ts";
+import { discoverConfig } from "../services/agentConfig.ts";
+import { resolveClaudePath } from "../services/claudeAcpChannel.ts";
 import { codexService } from "../services/CodexService.ts";
+import { diffBase } from "../services/GitWatcher.ts";
 import { GitHubService } from "../services/GitHubService.ts";
-import { gitWatcher } from "../services/GitWatcher.ts";
-import { detectLocalRepo, GitWorktreeManager } from "../services/GitWorktreeManager.ts";
+import { GitWorktreeManager } from "../services/GitWorktreeManager.ts";
 import { globalConfig } from "../services/GlobalConfigService.ts";
+import {
+  acknowledgeInitiativeHandoff,
+  listInitiativeActivity,
+  pendingInitiativeHandoffs,
+} from "../services/initiativeActivity.ts";
 import { LinearService } from "../services/LinearService.ts";
-import type { OrchestratorService } from "../services/OrchestratorService.ts";
-import { broadcastNotification, killShellSession, spawnShellSession } from "./broadcast.ts";
-
-const VALID_STATUSES: TicketStatus[] = ["backlog", "in-progress", "review", "done"];
-const VALID_AGENT_TYPES: AgentType[] = ["claude-code", "codex", "custom"];
+import { projectDocs } from "../services/ProjectDocService.ts";
+import { gitFor, requireProject, type ProjectService } from "../services/ProjectService.ts";
+import { requireTask, taskService } from "../services/TaskService.ts";
+import { requireThread, type ThreadService } from "../services/ThreadService.ts";
+import { threadSessions } from "../services/ThreadSessionManager.ts";
+import { killShellSession, spawnShellSession } from "./broadcast.ts";
 
 const log = logger.child("ipc");
 
@@ -54,28 +50,36 @@ const configDataSchema = z.record(z.string(), z.string());
 
 // ─── Guards ───────────────────────────────────────────────────────────────────
 
-function requireAgent(id: string): Agent {
-  const agent = agentStmts.get.get(id);
-  if (!agent) {
-    throw new Error("agent not found");
-  }
-  return agent;
+/** `null` is the global scope; anything else must name a real project. */
+function scopeOf(projectId: string | null): string {
+  return projectId === null ? GLOBAL_SCOPE : requireProject(projectId).id;
 }
 
-function requireTicket(id: string): Ticket {
-  const ticket = ticketStmts.get.get(id);
-  if (!ticket) {
-    throw new Error("ticket not found");
-  }
-  return ticket;
-}
+/**
+ * A project's effective settings for `provider`: its own keys over the global ones, and
+ * for GitHub, owner/repo detected from origin as the last resort.
+ */
+function effectiveIntegration(
+  provider: IntegrationProvider,
+  projectId: string | null,
+): IntegrationConfig {
+  const global = integrationStmts.getAll(GLOBAL_SCOPE, provider);
+  const local = projectId === null ? {} : integrationStmts.getAll(scopeOf(projectId), provider);
+  const config: Record<string, string> = { ...global, ...local };
 
-function requireRemote(): RemoteConfig {
-  const config = remoteStmts.get.get();
-  if (!config) {
-    throw new Error("no remote configured");
+  if (provider === "github" && projectId !== null && (!config.owner || !config.repo)) {
+    const detected = parseGitHubOwnerRepo(requireProject(projectId).repoUrl);
+    if (detected) {
+      config.owner ??= detected.owner;
+      config.repo ??= detected.repo;
+    }
   }
-  return config;
+
+  return {
+    ...config,
+    hasPat: !!globalConfig.getPat(provider),
+    overrides: Object.keys(local),
+  };
 }
 
 /** The routes cast `provider` unchecked; renderer input is untrusted, so validate. */
@@ -135,180 +139,33 @@ function buildReviewMessage(comments: DiffComment[]): string {
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
 export interface HandlerDeps {
-  orchestrator: OrchestratorService;
-  /** Repo root, replacing the old `process.env.REPO_PATH ?? process.cwd()` fallbacks. */
-  repoPath: string;
+  threads: ThreadService;
+  projects: ProjectService;
+  /** The OS folder picker. Injected because `src/backend` may not import electron. */
+  pickDirectory: () => Promise<string | null>;
+  pickAttachments: () => Promise<PromptAttachment[]>;
 }
 
-export function createHandlers({ orchestrator, repoPath }: HandlerDeps): IpcHandlers {
+export function createHandlers({
+  threads,
+  projects,
+  pickDirectory,
+  pickAttachments,
+}: HandlerDeps): IpcHandlers {
   return {
-    "agents.addComment": (id, filePath, side, startLine, endLine, content) => {
-      const agent = requireAgent(id);
-      if (!filePath || typeof endLine !== "number" || !content?.trim()) {
-        throw new Error("filePath, endLine, and content are required");
-      }
-
-      const commentId = randomUUID();
-      diffCommentStmts.insert.run({
-        $agentId: agent.id,
-        $content: content.trim(),
-        $createdAt: Date.now(),
-        $endLine: endLine,
-        $filePath: filePath,
-        $id: commentId,
-        $side: side ?? "additions",
-        $startLine: startLine ?? endLine,
-      });
-
-      return diffCommentStmts.listByAgent.all(agent.id).find((dc) => dc.id === commentId)!;
-    },
-
-    // `message` is accepted for call-signature parity and ignored, as the route did —
-    // the agent is always asked to write its own commit message.
-    "agents.commit": async (id) => {
-      const agent = requireAgent(id);
-      await acpClientManager.writeToAgent(
-        agent,
-        "Please commit all current changes with a descriptive commit message.",
-      );
-    },
-
-    "agents.createShell": (id) => {
-      const agent = requireAgent(id);
-      const sessionId = randomUUID();
-      spawnShellSession(sessionId, agent.worktreePath);
-      return { cwd: agent.worktreePath, id: sessionId };
-    },
-
-    "agents.deleteComment": (id, commentId) => {
-      const agent = requireAgent(id);
-      diffCommentStmts.delete.run(commentId, agent.id);
-    },
-
-    "agents.get": (id) => requireAgent(id),
-
-    "agents.getAcpState": (id) => acpClientManager.getState(requireAgent(id).id),
-
-    "agents.list": () => agentStmts.list.all(),
-
-    "agents.getDiff": async (id) => {
-      const agent = requireAgent(id);
-      const remoteConfig = requireRemote();
-
-      try {
-        const git = new GitWorktreeManager(remoteConfig.localPath);
-        return await git.getDiff(agent.worktreePath, agent.baseBranch);
-      } catch (error) {
-        log.error("failed to fetch diff", { agentId: agent.id, ...errorMeta(error) });
-        throw error;
-      }
-    },
-
-    "agents.interrupt": (id) => {
-      acpClientManager.interrupt(requireAgent(id).id);
-    },
-
-    "agents.kill": (id) => {
-      const agent = requireAgent(id);
-      acpClientManager.kill(agent.id);
-      agentStmts.updateStatus.run({
-        $endedAt: Date.now(),
-        $id: agent.id,
-        $status: "error",
-      });
-    },
-
-    "agents.listComments": (id) => diffCommentStmts.listByAgent.all(requireAgent(id).id),
-
-    "agents.merge": async (id) => {
-      const agent = requireAgent(id);
-      const remoteConfig = requireRemote();
-
-      try {
-        const git = new GitWorktreeManager(remoteConfig.localPath);
-        const result = await git.mergeToBase(agent.worktreePath, agent.branch, agent.baseBranch);
-
-        if (result.success) {
-          const ticket = ticketStmts.get.get(agent.ticketId);
-          if (ticket) {
-            ticketStmts.updateStatus.run({
-              $id: ticket.id,
-              $status: "done",
-              $updatedAt: Date.now(),
-            });
-            const updatedTicket = ticketStmts.get.get(ticket.id);
-            if (updatedTicket) {
-              broadcastNotification({ ticket: updatedTicket, type: "ticket-updated" });
-            }
-            orchestrator.onTicketMoved(ticket.id, "done").catch((error) => {
-              log.error("orchestrator cleanup failed after merge", {
-                agentId: agent.id,
-                ...errorMeta(error),
-              });
-            });
-          }
-        }
-
-        return result;
-      } catch (error) {
-        log.error("merge threw unexpected error", { agentId: agent.id, ...errorMeta(error) });
-        throw error;
-      }
-    },
-
-    "agents.rebase": async (id) => {
-      const agent = requireAgent(id);
-      const remoteConfig = requireRemote();
-      const isRunning = acpClientManager.isRunning(agent.id);
-
-      try {
-        const git = new GitWorktreeManager(remoteConfig.localPath);
-        const result = await git.rebase(agent.worktreePath, agent.baseBranch, !isRunning);
-        if (result.conflicted && isRunning) {
-          await acpClientManager.writeToAgent(
-            agent,
-            "There are conflicts when rebasing onto the base branch. Please resolve the conflicts, complete the rebase, and commit.",
-          );
-        }
-        return { ...result, resolving: result.conflicted && isRunning };
-      } catch (error) {
-        log.error("rebase threw unexpected error", { agentId: agent.id, ...errorMeta(error) });
-        throw error;
-      }
-    },
-
-    "agents.restart": async (id) => {
-      const agent = requireAgent(id);
-      await acpClientManager.killAndWait(agent.id);
-      await orchestrator.resumeAgent(agent);
-    },
-
-    "agents.sendInput": async (id, input, clientId) => {
-      if (!input) {
-        throw new Error("input is required");
-      }
-      const agent = requireAgent(id);
-
-      try {
-        await acpClientManager.writeToAgent(agent, input, clientId);
-      } catch (error) {
-        log.error("failed to write input to agent", { agentId: id, ...errorMeta(error) });
-        throw error;
-      }
-    },
-
-    "agents.submitReview": async (id) => {
-      const agent = requireAgent(id);
-      const comments = diffCommentStmts.listByAgent.all(agent.id);
-      if (comments.length === 0) {
-        throw new Error("no comments to submit");
-      }
-
-      const message = buildReviewMessage(comments);
-      await acpClientManager.writeToAgent(agent, message);
-      diffCommentStmts.deleteByAgent.run(agent.id);
-      return { message, ok: true };
-    },
+    "agents.claude.path": resolveClaudePath,
+    "agents.config": (projectId, agentType, customCommand) =>
+      discoverConfig(requireProject(projectId).localPath, agentType, customCommand),
+    "attachments.pick": pickAttachments,
+    "initiatives.activity": listInitiativeActivity,
+    "initiatives.handoffs": pendingInitiativeHandoffs,
+    "initiatives.acknowledgeHandoff": (id) => acknowledgeInitiativeHandoff(id),
+    "docs.create": (projectId, content) => projectDocs.create(projectId, content),
+    "docs.history": projectDocs.history,
+    "docs.list": projectDocs.list,
+    "docs.read": projectDocs.read,
+    "docs.update": (projectId, id, revision, content) =>
+      projectDocs.update(projectId, id, revision, content),
 
     "integrations.codex.status": async () => {
       try {
@@ -319,8 +176,8 @@ export function createHandlers({ orchestrator, repoPath }: HandlerDeps): IpcHand
       }
     },
 
-    "integrations.deleteConfig": (provider) => {
-      integrationStmts.deleteAll(requireProvider(provider));
+    "integrations.deleteConfig": (provider, projectId) => {
+      integrationStmts.deleteAll(scopeOf(projectId), requireProvider(provider));
       return { ok: true };
     },
 
@@ -329,32 +186,15 @@ export function createHandlers({ orchestrator, repoPath }: HandlerDeps): IpcHand
       return { ok: true };
     },
 
-    "integrations.getConfig": (provider) => {
-      const p = requireProvider(provider);
-      const config = integrationStmts.getAll(p);
-      const hasPat = !!globalConfig.getPat(p);
+    "integrations.getConfig": (provider, projectId) =>
+      effectiveIntegration(requireProvider(provider), projectId),
 
-      // Auto-detect owner/repo from remote config if not explicitly saved
-      if (p === "github" && (!config.owner || !config.repo)) {
-        const remote = remoteStmts.get.get();
-        if (remote) {
-          const detected = parseGitHubOwnerRepo(remote.repoUrl);
-          if (detected) {
-            config.owner ??= detected.owner;
-            config.repo ??= detected.repo;
-          }
-        }
-      }
-
-      return { ...config, hasPat } as IntegrationConfig;
-    },
-
-    "integrations.github.listIssues": async (state = "open") => {
+    "integrations.github.listIssues": async (projectId, state = "open") => {
       const pat = globalConfig.getPat("github");
       if (!pat) {
         throw new Error("GitHub not configured");
       }
-      const config = integrationStmts.getAll("github");
+      const config = effectiveIntegration("github", projectId);
       if (!config.owner || !config.repo) {
         throw new Error("GitHub owner/repo not set");
       }
@@ -362,30 +202,16 @@ export function createHandlers({ orchestrator, repoPath }: HandlerDeps): IpcHand
       if (!parsedState.success) {
         throw new Error("state must be one of: open, closed, all");
       }
-
-      const svc = new GitHubService(pat, config.owner, config.repo);
-      try {
-        return await svc.listIssues(parsedState.data);
-      } catch (error) {
-        log.error("github list issues failed", { error: (error as Error).message });
-        throw error;
-      }
+      return new GitHubService(pat, config.owner, config.repo).listIssues(parsedState.data);
     },
 
-    "integrations.linear.listIssues": async () => {
+    "integrations.linear.listIssues": async (projectId) => {
       const pat = globalConfig.getPat("linear");
       if (!pat) {
         throw new Error("Linear not configured");
       }
-      const config = integrationStmts.getAll("linear");
-
-      const svc = new LinearService(pat);
-      try {
-        return await svc.listIssues(config.teamId ?? undefined);
-      } catch (error) {
-        log.error("linear list issues failed", { error: (error as Error).message });
-        throw error;
-      }
+      const config = effectiveIntegration("linear", projectId);
+      return new LinearService(pat).listIssues(config.teamId ?? undefined);
     },
 
     "integrations.linear.listTeams": async () => {
@@ -393,135 +219,57 @@ export function createHandlers({ orchestrator, repoPath }: HandlerDeps): IpcHand
       if (!pat) {
         throw new Error("Linear not configured");
       }
-
-      const svc = new LinearService(pat);
-      try {
-        return await svc.listTeams();
-      } catch (error) {
-        log.error("linear list teams failed", { error: (error as Error).message });
-        throw error;
-      }
+      return new LinearService(pat).listTeams();
     },
 
-    "integrations.saveConfig": (provider, data) => {
+    "integrations.saveConfig": (provider, data, projectId) => {
       const p = requireProvider(provider);
+      const scope = scopeOf(projectId);
       const parsed = configDataSchema.safeParse(data);
       if (!parsed.success) {
         throw new Error("config must be a map of string values");
       }
 
       for (const [key, value] of Object.entries(parsed.data)) {
-        if (!value) {
+        if (!value && !(p === "linear" && key === "teamId")) {
           continue;
         }
         if (key === "pat") {
           globalConfig.setPat(p, value);
         } else {
-          integrationStmts.set(p, key, value);
+          integrationStmts.set(scope, p, key, value);
         }
       }
       return { ok: true };
     },
 
-    "remote.clone": async (config) => {
-      if (!config?.repoUrl || !config.localPath) {
-        throw new Error("repoUrl and localPath are required");
-      }
+    "projects.add": (path) => projects.add(path),
 
-      const next: RemoteConfig = {
-        baseBranch: config.baseBranch ?? "main",
-        localPath: config.localPath,
-        repoUrl: config.repoUrl,
-      };
+    "projects.list": () => projectStmts.list.all(),
 
-      const git = new GitWorktreeManager(next.localPath);
-      await git.clone(next.repoUrl, next.localPath);
-      remoteStmts.upsert.run({
-        $baseBranch: next.baseBranch,
-        $localPath: next.localPath,
-        $repoUrl: next.repoUrl,
-      });
-      gitWatcher.start(next.localPath, broadcastNotification);
-    },
+    "projects.pickDirectory": () => pickDirectory(),
 
-    "remote.detect": async (path) => {
-      const searchPath = path ?? repoPath;
+    "projects.remove": (id) => projects.remove(id),
 
-      const detected = await detectLocalRepo(searchPath);
-      if (!detected) {
-        throw new Error(`No git repo found at: ${searchPath}`);
-      }
+    "projects.update": (id, data) => projects.update(id, data),
 
-      remoteStmts.upsert.run({
-        $baseBranch: detected.baseBranch,
-        $localPath: detected.localPath,
-        $repoUrl: detected.repoUrl,
-      });
-      gitWatcher.start(detected.localPath, broadcastNotification);
-
-      return detected;
-    },
-
-    "remote.getBranch": async () => {
-      const config = remoteStmts.get.get();
-      if (!config?.localPath) {
-        return { branch: null };
-      }
+    "remote.listBranches": async (projectId) => {
+      const git = gitFor(projectId);
       try {
-        const git = new GitWorktreeManager(config.localPath);
-        return { branch: await git.currentBranch() };
-      } catch {
-        return { branch: null };
-      }
-    },
-
-    "remote.getConfig": () => remoteStmts.get.get(),
-
-    "remote.listBranches": async () => {
-      const config = remoteStmts.get.get();
-      if (!config?.localPath) {
-        return { branches: [] };
-      }
-
-      try {
-        const git = new GitWorktreeManager(config.localPath);
         return { branches: await git.listBranches() };
       } catch (error) {
-        log.error("failed to list branches", {
-          localPath: config.localPath,
-          ...errorMeta(error),
-        });
+        log.error("failed to list branches", { projectId, ...errorMeta(error) });
         throw new Error("Failed to list branches", { cause: error });
       }
     },
 
-    "remote.pull": async (localPath) => {
-      const config = remoteStmts.get.get();
-      const target = localPath ?? config?.localPath;
-      if (!target) {
-        throw new Error("localPath is required");
-      }
-
-      const git = new GitWorktreeManager(target);
-      await git.pull(config?.baseBranch ?? "main");
+    "remote.pull": async (projectId) => {
+      const project = requireProject(projectId);
+      await gitFor(project.id).pull(project.baseBranch);
     },
 
-    "remote.push": async (branch, localPath) => {
-      const config = remoteStmts.get.get();
-      const target = localPath ?? config?.localPath;
-      const targetBranch = branch ?? config?.baseBranch;
-      if (!target || !targetBranch) {
-        throw new Error("branch and localPath are required");
-      }
-
-      const git = new GitWorktreeManager(target);
-      await git.push(targetBranch);
-    },
-
-    "shell.create": () => {
-      const remoteConfig = remoteStmts.get.get();
-      const cwd = remoteConfig?.localPath ?? repoPath;
-
+    "shell.create": (projectId) => {
+      const cwd = requireProject(projectId).localPath;
       const sessionId = randomUUID();
       spawnShellSession(sessionId, cwd);
       return { cwd, id: sessionId };
@@ -531,269 +279,124 @@ export function createHandlers({ orchestrator, repoPath }: HandlerDeps): IpcHand
       killShellSession(id);
     },
 
-    "tickets.archive": (id) => {
-      const now = Date.now();
-      const result = ticketStmts.archive.run({ $archivedAt: now, $id: id });
-      if (result.changes === 0) {
-        requireTicket(id);
-        throw new Error("ticket already archived");
-      }
+    "tasks.create": (data) =>
+      taskService.create(requireThread(data?.threadId).id, {
+        notes: data.notes,
+        source: "user",
+        title: data.title,
+      }),
 
-      const updated = requireTicket(id);
-      broadcastNotification({ tickets: ticketStmts.list.all(), type: "kanban-sync" });
-      return updated;
+    "tasks.delete": (id) => taskService.delete(id),
+
+    "tasks.importIssues": (threadId, issues) =>
+      taskService.importIssues(requireThread(threadId).id, issues),
+
+    "tasks.list": () => taskStmts.list(),
+
+    "tasks.move": (id, status, position) => {
+      const before = requireTask(id);
+      const task = taskService.update(id, { position, status });
+      if (task.status === "in_progress" && before.status !== "in_progress") {
+        threads.startTask(task);
+      }
+      return task;
     },
 
-    "planning.start": () => {
-      const remoteConfig = requireRemote();
-      // The repo root, not a worktree: planning has to read the real code, and it never
-      // writes (plan mode), so it needs no isolation.
-      return planningService.start(remoteConfig.localPath);
-    },
+    "tasks.update": (id, data) =>
+      taskService.update(id, { notes: data?.notes, title: data?.title }),
 
-    "planning.send": (id, text) => {
-      const trimmed = text?.trim();
-      if (!trimmed) {
-        throw new Error("message is required");
+    "threads.addComment": (id, filePath, side, startLine, endLine, content) => {
+      const thread = requireThread(id);
+      if (!filePath || typeof endLine !== "number" || !content?.trim()) {
+        throw new Error("filePath, endLine, and content are required");
       }
-      return planningService.send(id, trimmed);
-    },
-
-    "planning.latest": () => planningService.latest(),
-
-    "planning.toTickets": (id) => {
-      // Guards against double-conversion: PlanningSessionState.status is the ACP TURN
-      // status (idle/running/completed/failed), which says nothing about whether this
-      // plan already became tickets. The DB row's status is the session lifecycle
-      // (idle -> completed, set below), and it is what tells us that.
-      const row = planningStmts.get.get(id);
-      if (!row) {
-        throw new Error("planning session not found");
-      }
-      if (row.status === "completed") {
-        throw new Error("tickets were already created from this plan");
-      }
-
-      const state = planningService.getState(id);
-      if (!state) {
-        throw new Error("planning session not found");
-      }
-      if (!state.plan) {
-        throw new Error("this session has no plan yet — ask the agent to finish planning first");
-      }
-
-      const parsed = parsePlan(state.plan);
-      if (parsed.units.length === 0) {
-        // The deterministic parse found nothing. The format drifted, or the model changed.
-        // An LLM structuring pass belongs here; until then, say so rather than silently
-        // creating zero tickets and looking like it worked.
-        throw new Error(
-          "could not find any '## Unit N — Title' sections in the plan; nothing to create",
-        );
-      }
-
-      const baseBranch = remoteStmts.get.get()?.baseBranch ?? null;
-      // Shared framing, prepended to every ticket: each unit is executed by its own agent in
-      // its own worktree with no sight of the others, so without this the agent for "add a
-      // focus-ticket event" has no idea why that event should exist.
-      const preamble = [parsed.title && `# ${parsed.title}`, parsed.context]
-        .filter(Boolean)
-        .join("\n\n");
-
-      // Created in the plan's own order so `created_at` ascends with unit number: the board
-      // sorts by created_at, and a plan read top-to-bottom should look like one.
-      const byUnit = new Map<number, string>();
-      const created: Ticket[] = [];
-      for (const unit of parsed.units) {
-        const now = Date.now();
-        const ticket: Ticket = {
-          baseBranch,
-          createdAt: now,
-          description: preamble ? `${preamble}\n\n---\n\n${unit.body}` : unit.body,
-          id: randomUUID(),
-          status: "backlog",
-          title: unit.title,
-          updatedAt: now,
-        };
-        ticketStmts.insert.run({
-          $baseBranch: ticket.baseBranch ?? null,
-          $createdAt: ticket.createdAt,
-          $description: ticket.description,
-          $id: ticket.id,
-          $status: ticket.status,
-          $title: ticket.title,
-          $updatedAt: ticket.updatedAt,
-        });
-        byUnit.set(unit.number, ticket.id);
-        created.push(ticket);
-      }
-
-      // Edges second: every ticket must exist before any edge can reference it, or the FK
-      // rejects it. A dependency on a unit the plan never defined is dropped, not fatal —
-      // one bad reference should not throw away an otherwise good plan.
-      for (const unit of parsed.units) {
-        const ticketId = byUnit.get(unit.number)!;
-        for (const dependsOnNumber of unit.dependsOn) {
-          const blockerId = byUnit.get(dependsOnNumber);
-          if (!blockerId) {
-            log.warn("plan references an undefined unit; dropping the edge", {
-              from: unit.number,
-              to: dependsOnNumber,
-            });
-            continue;
-          }
-          ticketDependencyStmts.add.run(ticketId, blockerId);
-        }
-      }
-
-      planningStmts.setStatus.run({ $endedAt: Date.now(), $id: id, $status: "completed" });
-      log.info("plan converted to tickets", { count: created.length, id });
-      broadcastNotification({ tickets: ticketStmts.list.all(), type: "kanban-sync" });
-      return created;
-    },
-
-    "tickets.create": (data) => {
-      const title = data?.title?.trim();
-      if (!title) {
-        throw new Error("title is required");
-      }
-
-      const now = Date.now();
-      const ticket: Ticket = {
-        baseBranch: remoteStmts.get.get()?.baseBranch ?? null,
-        createdAt: now,
-        description: data.description?.trim() ?? "",
+      const comment: DiffComment = {
+        content: content.trim(),
+        createdAt: Date.now(),
+        endLine,
+        filePath,
         id: randomUUID(),
-        status: "backlog",
-        title,
-        updatedAt: now,
+        side: side === "deletions" ? "deletions" : "additions",
+        startLine: startLine ?? endLine,
+        threadId: thread.id,
       };
-
-      ticketStmts.insert.run({
-        $baseBranch: ticket.baseBranch ?? null,
-        $createdAt: ticket.createdAt,
-        $description: ticket.description,
-        $id: ticket.id,
-        $status: ticket.status,
-        $title: ticket.title,
-        $updatedAt: ticket.updatedAt,
-      });
-
-      broadcastNotification({ ticket, type: "ticket-updated" });
-      return ticket;
+      diffCommentStmts.insert(comment);
+      return comment;
     },
 
-    "tickets.delete": async (id) => {
-      const existing = requireTicket(id);
+    "threads.answerDecision": (id, decisionId, answer) =>
+      threads.answerDecision(id, decisionId, answer),
 
-      if (existing.worktree) {
-        const remoteConfig = remoteStmts.get.get();
-        if (remoteConfig) {
-          const git = new GitWorktreeManager(remoteConfig.localPath);
-          await git.removeWorktree(existing.worktree);
-        }
-      }
+    "threads.archive": (id) => threads.archive(id),
 
-      ticketStmts.delete.run(id);
-      broadcastNotification({ tickets: ticketStmts.list.all(), type: "kanban-sync" });
+    // The agent writes its own commit message; it knows what it changed and why.
+    "threads.commit": (id) =>
+      threads.sendAppMessage(
+        id,
+        "Please commit all current changes with a descriptive commit message.",
+      ),
+
+    "threads.create": (input) => threads.create(input),
+
+    "threads.createShell": (id) => {
+      const { cwd } = requireThread(id);
+      const sessionId = randomUUID();
+      spawnShellSession(sessionId, cwd);
+      return { cwd, id: sessionId };
     },
 
-    "tickets.list": () => ticketStmts.list.all(),
+    "threads.delete": (id) => threads.delete(id),
 
-    "tickets.listDependencies": () => ticketDependencyStmts.listAll.all(),
-
-    "tickets.listArchived": () => ticketStmts.listArchived.all(),
-
-    // Explicit agent launch — called after the user picks Claude or Codex in the UI
-    "tickets.spawn": async (id, agentType: AgentTypeArg = "claude-code", customCommand) => {
-      if (!VALID_AGENT_TYPES.includes(agentType)) {
-        throw new Error(`agentType must be one of: ${VALID_AGENT_TYPES.join(", ")}`);
-      }
-
-      const ticket = requireTicket(id);
-      if (ticket.agentId && acpClientManager.isRunning(ticket.agentId)) {
-        throw new Error("agent already running for this ticket");
-      }
-
-      await orchestrator.spawnAgent(id, agentType, customCommand);
-
-      // Return the freshly-created agent so the frontend can update immediately
-      // without waiting for the agent-updated event.
-      const updatedTicket = requireTicket(id);
-      const agent = updatedTicket.agentId ? agentStmts.get.get(updatedTicket.agentId) : null;
-      return { agent, ticket: updatedTicket };
+    "threads.deleteComment": (id, commentId) => {
+      diffCommentStmts.delete(commentId, requireThread(id).id);
     },
 
-    "tickets.unarchive": (id) => {
-      const result = ticketStmts.unarchive.run({ $updatedAt: Date.now(), $id: id });
-      if (result.changes === 0) {
-        requireTicket(id);
-        throw new Error("ticket is not archived");
-      }
+    "threads.exitPlanMode": (id) => threads.exitPlanMode(id),
 
-      const updated = requireTicket(id);
-      broadcastNotification({ tickets: ticketStmts.list.all(), type: "kanban-sync" });
-      return updated;
+    "threads.getChat": (id) => threadSessions.getChat(requireThread(id).id),
+
+    "threads.getDiff": (id) => {
+      const thread = requireThread(id);
+      return new GitWorktreeManager(thread.cwd).getDiff(thread.cwd, diffBase(thread));
     },
 
-    "tickets.updateBaseBranch": async (id, baseBranch) => {
-      const ticket = requireTicket(id);
-      const remoteConfig = requireRemote();
-
-      const next = baseBranch?.trim();
-      if (!next) {
-        throw new Error("baseBranch is required");
-      }
-
-      const git = new GitWorktreeManager(remoteConfig.localPath);
-      const branches = await git.listBranches();
-      if (!branches.some((branch) => branch.name === next)) {
-        throw new Error(`Unknown branch: ${next}`);
-      }
-
-      ticketStmts.updateBaseBranch.run({
-        $baseBranch: next,
-        $id: id,
-        $updatedAt: Date.now(),
-      });
-
-      if (ticket.agentId) {
-        agentStmts.updateBaseBranch.run({ $baseBranch: next, $id: ticket.agentId });
-      }
-
-      const updatedTicket = ticketStmts.get.get(id);
-      const updatedAgent = updatedTicket?.agentId
-        ? agentStmts.get.get(updatedTicket.agentId)
-        : null;
-      if (updatedTicket) {
-        broadcastNotification({ ticket: updatedTicket, type: "ticket-updated" });
-      }
-      if (updatedAgent) {
-        broadcastNotification({ agent: updatedAgent, type: "agent-updated" });
-      }
-      return { agent: updatedAgent, ticket: updatedTicket };
+    "threads.interrupt": (id) => {
+      threadSessions.interrupt(requireThread(id).id);
     },
 
-    "tickets.updateStatus": (id, status) => {
-      if (!status || !VALID_STATUSES.includes(status)) {
-        throw new Error(`status must be one of: ${VALID_STATUSES.join(", ")}`);
+    "threads.list": () => threadStmts.list(),
+
+    "threads.listArchived": () => threadStmts.listArchived(),
+
+    "threads.listComments": (id) => diffCommentStmts.listByThread(requireThread(id).id),
+
+    "threads.markRead": (id) => threads.markRead(id),
+
+    "threads.moveToWorktree": (id, options) => threads.moveToWorktree(id, options),
+
+    "threads.rebase": (id) => threads.rebase(id),
+
+    "threads.rename": (id, title) => threads.rename(id, title),
+
+    "threads.restart": (id) => threads.restart(id),
+
+    "threads.config": (id) => threads.config(id),
+    "threads.send": (id, text, clientId, options) => threads.send(id, text, clientId, options),
+
+    "threads.setBaseBranch": (id, baseBranch) => threads.setBaseBranch(id, baseBranch),
+
+    "threads.submitReview": async (id) => {
+      const thread = requireThread(id);
+      const comments = diffCommentStmts.listByThread(thread.id);
+      if (comments.length === 0) {
+        throw new Error("no comments to submit");
       }
-      requireTicket(id);
-
-      ticketStmts.updateStatus.run({ $id: id, $status: status, $updatedAt: Date.now() });
-
-      const updated = requireTicket(id);
-      broadcastNotification({ ticket: updated, type: "ticket-updated" });
-
-      orchestrator.onTicketMoved(id, status).catch((error) => {
-        log.error("orchestrator failed after ticket status change", {
-          status,
-          ticketId: id,
-          ...errorMeta(error),
-        });
-      });
-
-      return updated;
+      const message = buildReviewMessage(comments);
+      await threads.send(thread.id, message);
+      diffCommentStmts.deleteByThread(thread.id);
+      return { message, ok: true };
     },
+
+    "threads.unarchive": (id) => threads.unarchive(id),
   };
 }

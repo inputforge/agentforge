@@ -3,24 +3,32 @@
  *
  * ── Startup order is load-bearing ──────────────────────────────────────────────
  *   1. `app.setName()`                    before ANY getPath("userData"), or dev
- *                                         writes its DB/registry to a directory
- *                                         literally named "Electron"
+ *                                         writes its DB to a directory literally
+ *                                         named "Electron"
  *   2. `registerSchemesAsPrivileged()`    before ready; Electron reads the table
  *                                         when the network service boots and
  *                                         silently ignores later calls
  *   3. `await resolveUserPath()`          before ANYTHING spawns — a Dock launch
  *                                         has launchd's PATH, not the user's
  *   4. `await app.whenReady()`
- *   5. resolve repo                       the DB is repo-scoped; no repo, no backend
- *   6. `await startBackend()`
- *   7. register IPC                       before the window can invoke anything
- *   8. `createWindow()`
+ *   5. `await startBackend()`             the DB is app-scoped (userData); projects
+ *                                         are added from the UI, never at boot
+ *   6. register IPC                       before the window can invoke anything
+ *   7. `createWindow()`
  *
  * `src/backend/` never imports `electron`. Main injects `send`, wiring the
  * backend's only push path to `webContents.send`.
  */
 
-import { app, BrowserWindow, dialog, type BrowserWindow as Win } from "electron";
+import { basename, join } from "node:path";
+
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  type BrowserWindow as Win,
+  type OpenDialogOptions,
+} from "electron";
 
 import { startBackend, type BackendBridge } from "../backend/bootstrap.ts";
 import { IPC_EVENT, type SessionEvent } from "../common/ipc.ts";
@@ -29,7 +37,6 @@ import { createLogger, logFilePath } from "./logger.ts";
 import { buildMenu } from "./menu.ts";
 import { notifyIfUnfocused } from "./osNotifications.ts";
 import { registerIpc } from "./registerIpc.ts";
-import { resolveRepoPath } from "./repoRegistry.ts";
 import { assertGit, resolveUserPath } from "./resolveUserPath.ts";
 import {
   APP_ORIGIN,
@@ -50,7 +57,7 @@ let backend: BackendBridge | null = null;
 /**
  * `app.setName` must precede every `getPath("userData")` call. Electron derives
  * userData from the app name, and in dev the name defaults to "Electron" — so a
- * single early getPath would pin repos.json and the log file into
+ * single early getPath would pin the database and the log file into
  * `~/Library/Application Support/Electron`, silently diverging from packaged runs.
  */
 app.setName("AgentForge");
@@ -156,7 +163,7 @@ function requestQuit(): void {
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 
 /**
- * Focus the window and tell the renderer to open `ticketId`.
+ * Focus the window and tell the renderer to open `threadId`.
  *
  * Only called from an OS notification click. Focus first, so the renderer navigates inside
  * a window the user can already see.
@@ -166,11 +173,11 @@ function requestQuit(): void {
  * step 8, and a resumed agent can fail immediately). So delivery waits for the load when
  * one is in flight rather than firing into a void.
  */
-function focusTicket(ticketId: string): void {
+function focusThread(threadId: string): void {
   if (mainWindow === null || mainWindow.isDestroyed()) {
     // window-all-closed quits, so no window means the app is starting or going away.
     // Nothing to focus and nowhere to route: dropping is the honest outcome.
-    log.debug("notification click with no window; ignoring", { ticketId });
+    log.debug("notification click with no window; ignoring", { threadId });
     return;
   }
 
@@ -181,7 +188,7 @@ function focusTicket(ticketId: string): void {
   window.show();
   window.focus();
 
-  const event: SessionEvent = { ticketId, type: "focus-ticket" };
+  const event: SessionEvent = { threadId, type: "focus-thread" };
   if (window.webContents.isLoading()) {
     window.webContents.once("did-finish-load", () => {
       window.webContents.send(IPC_EVENT, event);
@@ -211,18 +218,13 @@ function reactToEvent(channel: string, args: unknown[]): void {
   }
 
   if (event.type === "notification") {
-    notifyIfUnfocused(event.notification, mainWindow, focusTicket);
+    notifyIfUnfocused(event.notification, mainWindow, focusThread);
     return;
   }
 
   // Anything that can change what is waiting on the user. Notifications deliberately are
   // not in this list: they announce state, they do not change it.
-  if (
-    backend !== null &&
-    (event.type === "ticket-updated" ||
-      event.type === "agent-updated" ||
-      event.type === "kanban-sync")
-  ) {
+  if (backend !== null && (event.type === "thread-updated" || event.type === "threads-sync")) {
     // Fire-and-forget: `send` is synchronous and must stay that way — the renderer copy
     // cannot wait on a badge. refreshBadge swallows its own errors.
     void refreshBadge(backend.handlers);
@@ -244,6 +246,34 @@ function send(channel: string, ...args: unknown[]): void {
   mainWindow.webContents.send(channel, ...args);
 }
 
+/** The folder picker behind "Add project". Sheet-attached to the window when there is one. */
+async function pickProjectDirectory(): Promise<string | null> {
+  const options: OpenDialogOptions = {
+    buttonLabel: "Add Project",
+    defaultPath: app.getPath("home"),
+    message:
+      "Choose a git repository. AgentForge keeps thread worktrees in its .agentforge/ folder.",
+    properties: ["openDirectory", "createDirectory"],
+    title: "Add a project",
+  };
+  const { canceled, filePaths } =
+    mainWindow === null
+      ? await dialog.showOpenDialog(options)
+      : await dialog.showOpenDialog(mainWindow, options);
+  return canceled ? null : (filePaths[0] ?? null);
+}
+
+async function pickAttachments() {
+  const options: OpenDialogOptions = {
+    properties: ["openFile", "multiSelections"],
+    title: "Attach files",
+  };
+  const { canceled, filePaths } = mainWindow
+    ? await dialog.showOpenDialog(mainWindow, options)
+    : await dialog.showOpenDialog(options);
+  return canceled ? [] : filePaths.map((path) => ({ name: basename(path), path }));
+}
+
 async function boot(): Promise<void> {
   // Step 3 — before anything spawns, and before whenReady so it overlaps with
   // Electron's own startup rather than adding to it.
@@ -253,13 +283,17 @@ async function boot(): Promise<void> {
   await app.whenReady();
 
   applyCsp();
-  if (!isDev()) {
+  if (isDev()) {
+    // A packaged app takes its icon from the bundle (build/icon.png); unpackaged, the
+    // Dock would show Electron's.
+    app.dock?.setIcon(join(app.getAppPath(), "build/icon.png"));
+  } else {
     registerAppProtocol();
   }
 
   const gitError = await assertGit();
   if (gitError !== null) {
-    // Nothing works without git — every ticket action shells out to it. Fail here
+    // Nothing works without git — every thread action shells out to it. Fail here
     // with a real message instead of dying later inside a worktree call.
     log.error(gitError);
     await dialog.showMessageBox({
@@ -272,34 +306,29 @@ async function boot(): Promise<void> {
     return;
   }
 
-  // Step 5 — the DB lives at <repo>/.agentforge/data/agentforge.db and
-  // remote_config is pinned to one row, so a repo is not optional.
-  const repoPath = await resolveRepoPath();
-  if (repoPath === null) {
-    log.info("no repo selected; quitting");
-    app.exit(0);
-    return;
-  }
+  // Step 5
+  backend = await startBackend({
+    dataDir: app.getPath("userData"),
+    pickDirectory: pickProjectDirectory,
+    pickAttachments,
+    send,
+  });
 
-  // Step 6
-  backend = await startBackend({ repoPath, send });
-
-  // Step 7 — before the window exists, so the renderer cannot invoke into a void.
+  // Step 6 — before the window exists, so the renderer cannot invoke into a void.
   registerIpc(backend);
 
   // Seed the badge before the window opens. `reactToEvent` only refreshes it on state
-  // changes, and there may be none for a while: agents resumed above can already be in
-  // `review` from a previous session, so waiting for an event would show 0 over real work.
+  // changes, and threads left unread by a previous session would otherwise show 0.
   await refreshBadge(backend.handlers);
 
-  // Step 8
+  // Step 7
   mainWindow = createWindow();
   buildMenu(mainWindow);
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
 
-  log.info(`AgentForge ready (${isDev() ? "dev" : APP_ORIGIN}) repo=${repoPath}`);
+  log.info(`AgentForge ready (${isDev() ? "dev" : APP_ORIGIN})`);
 }
 
 /**

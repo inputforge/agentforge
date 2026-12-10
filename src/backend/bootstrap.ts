@@ -3,12 +3,14 @@
  *
  * This module owns the whole backend lifecycle and is deliberately Electron-agnostic:
  * nothing under `src/backend/` imports `electron`. Main injects `send` (the only push
- * path to the renderer) and `repoPath` (the repo root — a packaged app's cwd is `/`,
- * so `process.cwd()` is never a usable fallback).
+ * path to the renderer), `dataDir` (where the app-scoped database lives — a packaged
+ * app's cwd is `/`, so `process.cwd()` is never usable) and `pickDirectory` (the OS
+ * folder picker, for adding projects).
  */
 
 import type { IpcHandlers } from "../common/ipc.ts";
-import { agentStmts, initDb, remoteStmts } from "./db/index.ts";
+import type { PromptAttachment } from "../common/types.ts";
+import { initDb, threadStmts } from "./db/index.ts";
 import {
   broadcastNotification,
   createHandlers,
@@ -21,11 +23,12 @@ import {
   unsubscribeShell,
   writeShell,
 } from "./ipc/index.ts";
-import { errorMeta, logger } from "./lib/logger.ts";
-import { acpClientManager } from "./services/AcpClientManager.ts";
+import { logger } from "./lib/logger.ts";
+import { createAgentforgeTools } from "./services/agentforgeTools.ts";
 import { gitWatcher } from "./services/GitWatcher.ts";
-import { detectLocalRepo } from "./services/GitWorktreeManager.ts";
-import { OrchestratorService } from "./services/OrchestratorService.ts";
+import { ProjectService } from "./services/ProjectService.ts";
+import { ThreadService } from "./services/ThreadService.ts";
+import { threadSessions } from "./services/ThreadSessionManager.ts";
 
 /** Total budget for tearing down every PTY and agent — Electron must not wait on a hung agent. */
 const SHUTDOWN_BUDGET_MS = 5000;
@@ -45,58 +48,23 @@ export interface BackendBridge {
 }
 
 export interface StartBackendOptions {
-  repoPath: string;
+  /** Directory holding `agentforge.db`. */
+  dataDir: string;
   send: SendFn;
+  pickDirectory: () => Promise<string | null>;
+  pickAttachments: () => Promise<PromptAttachment[]>;
 }
 
-/** Auto-detect the local git repo on startup — only seeds if no config saved yet. */
-async function seedRemoteConfigIfEmpty(repoPath: string): Promise<void> {
-  const existing = remoteStmts.get.get();
-  if (existing) {
-    return;
-  } // user already configured one, don't overwrite
-
-  const detected = await detectLocalRepo(repoPath);
-  if (!detected) {
-    log.info("no git repo detected at startup", { searchPath: repoPath });
-    return;
+/**
+ * Agents are started on demand, so boot starts none. It only watches live threads for diffs
+ * and settles threads whose turn the last shutdown cut off.
+ */
+function restoreThreads(): void {
+  for (const thread of threadStmts.listRunning()) {
+    threadSessions.recoverInterrupted(thread);
   }
-
-  remoteStmts.upsert.run({
-    $baseBranch: detected.baseBranch,
-    $localPath: detected.localPath,
-    $repoUrl: detected.repoUrl,
-  });
-  log.info("auto-detected repo", {
-    baseBranch: detected.baseBranch,
-    localPath: detected.localPath,
-    repoUrl: detected.repoUrl,
-  });
-}
-
-function startGitWatcherIfConfigured(): void {
-  const config = remoteStmts.get.get();
-  if (config) {
-    gitWatcher.start(config.localPath, broadcastNotification);
-    log.info("git watcher started", { localPath: config.localPath });
-  }
-}
-
-/** Re-attach to any agents that were running when the app last shut down. */
-function resumeInterruptedAgents(orchestrator: OrchestratorService): void {
-  const runningAgents = agentStmts.listRunning.all();
-  if (runningAgents.length === 0) {
-    return;
-  }
-
-  log.info("resuming interrupted agents", { count: runningAgents.length });
-  for (const agent of runningAgents) {
-    orchestrator.resumeAgent(agent).catch((error: Error) =>
-      log.error("failed to resume agent", {
-        agentId: agent.id,
-        ...errorMeta(error),
-      }),
-    );
+  for (const thread of threadStmts.list()) {
+    gitWatcher.watchThread(thread);
   }
 }
 
@@ -107,53 +75,38 @@ async function teardown(): Promise<void> {
   gitWatcher.stop();
   killAllShellSessions();
 
-  // In-memory, not agentStmts.listRunning.all(): the DB's `status` column and the real
-  // process state can fall out of step (a crash between a status write and the actual
-  // exit, a resumed session, any other such window), and a stale DB-derived list would
-  // either try to kill an agent that already exited or miss one that is genuinely still
-  // running. listRunningAgentIds() is the one place that cannot be stale.
-  const runningAgentIds = acpClientManager.listRunningAgentIds();
-  const kills = runningAgentIds.map((agentId) =>
-    acpClientManager.killAndWait(agentId).catch((error: Error) =>
-      log.warn("failed to kill agent during shutdown", {
-        agentId,
-        ...errorMeta(error),
-      }),
-    ),
-  );
-
-  // One shared budget for all agents — never a timeout per agent.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const deadline = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, SHUTDOWN_BUDGET_MS);
-    });
-    await Promise.race([Promise.allSettled(kills).then(() => undefined), deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
+  const live = threadSessions.liveThreadIds().length;
+  // One shared budget for all agents, never a timeout per agent.
+  await threadSessions.shutdown(SHUTDOWN_BUDGET_MS);
 
   resetBroadcast();
-  log.info("backend shutdown complete", { agents: runningAgentIds.length });
+  log.info("backend shutdown complete", { agents: live });
 }
 
 export async function startBackend(opts: StartBackendOptions): Promise<BackendBridge> {
-  // Attach the renderer first so startup broadcasts (agent resume) are delivered.
+  // Attach the renderer first so startup broadcasts are delivered.
   initBroadcast(opts.send);
 
-  const orchestrator = new OrchestratorService(broadcastNotification);
+  const threads = new ThreadService(broadcastNotification);
+  const projects = new ProjectService(broadcastNotification);
+  threadSessions.provideTools((thread) => createAgentforgeTools(thread, threads));
 
-  initDb(opts.repoPath);
-  await seedRemoteConfigIfEmpty(opts.repoPath);
-  startGitWatcherIfConfigured();
-  resumeInterruptedAgents(orchestrator);
+  initDb(opts.dataDir);
+  gitWatcher.init(broadcastNotification);
+  projects.watchAll();
+  restoreThreads();
 
-  log.info("backend started", { repoPath: opts.repoPath });
+  log.info("backend started", { dataDir: opts.dataDir });
 
   let shutdownPromise: Promise<void> | null = null;
 
   return {
-    handlers: createHandlers({ orchestrator, repoPath: opts.repoPath }),
+    handlers: createHandlers({
+      pickAttachments: opts.pickAttachments,
+      pickDirectory: opts.pickDirectory,
+      projects,
+      threads,
+    }),
     pty: {
       resize: resizeShell,
       subscribe: subscribeShell,

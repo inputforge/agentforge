@@ -9,23 +9,33 @@
  */
 
 import type {
-  AcpAgentState,
-  Agent,
+  AgentType,
   CodexStatus,
-  DependencyEdge,
+  DecisionAnswer,
   DiffComment,
   DiffResult,
+  DocContent,
+  DocRevision,
   GitBranchInfo,
   GitHubIssue,
   IntegrationConfig,
+  InitiativeActivity,
+  InitiativeActivityPage,
+  IssueImport,
   LinearIssue,
   LinearTeam,
-  MergeResult,
+  AgentConfigOption,
   NotificationPayload,
-  PlanningSessionState,
-  RemoteConfig,
-  Ticket,
-  TicketStatus,
+  Project,
+  ProjectDoc,
+  ProjectDocSummary,
+  PromptAttachment,
+  PromptOptions,
+  Task,
+  TaskStatus,
+  Thread,
+  ThreadChatState,
+  ThreadMode,
 } from "./types.ts";
 
 // ─── Channels ─────────────────────────────────────────────────────────────────
@@ -53,37 +63,124 @@ export const BRIDGE_KEY = "agentforge";
 // ─── Events (main → renderer) ─────────────────────────────────────────────────
 
 export type SessionEvent =
-  | { type: "ticket-updated"; ticket: Ticket }
-  | { type: "agent-updated"; agent: Agent }
+  | { type: "thread-updated"; thread: Thread }
+  /** The full live (non-archived) thread list. Sent when threads appear or disappear. */
+  | { type: "threads-sync"; threads: Thread[]; archivedThreads: Thread[] }
+  /** Every task of one thread, in board order. */
+  | { type: "tasks-updated"; threadId: string; tasks: Task[] }
+  | { type: "doc-updated"; doc: ProjectDocSummary }
+  | { type: "initiative-activity-updated"; coordinatorId: string }
+  | { type: "chat-updated"; threadId: string; state: ThreadChatState }
+  | { type: "diff-updated"; threadId: string; diff: DiffResult }
   | { type: "notification"; notification: NotificationPayload }
-  | { type: "kanban-sync"; tickets: Ticket[] }
-  | { type: "branch-updated"; branch: string | null }
-  | { type: "diff-updated"; agentId: string; diff: DiffResult }
-  | { type: "acp-state-updated"; agentId: string; state: AcpAgentState }
-  | { type: "branches-updated" }
+  | { type: "projects-updated"; projects: Project[] }
+  | { type: "branches-updated"; projectId: string }
   /**
-   * The planning conversation advanced. Carries no id because there is one planning session
-   * at a time — unlike agents, which are per-ticket and concurrent.
-   */
-  | { type: "planning-state-updated"; state: PlanningSessionState }
-  /**
-   * Open a ticket, asked for by the main process rather than the user.
+   * Open a thread, asked for by the main process rather than the user.
    *
    * The only emitter is a click on an OS notification: main focuses the window, then
-   * tells the renderer where to go. Unlike every other event here this carries no state
-   * — it is an instruction, because routing lives in the renderer (`store.openTicket`)
-   * and main has no way to reach it otherwise.
+   * tells the renderer where to go, because routing lives in the renderer.
    */
-  | { type: "focus-ticket"; ticketId: string };
+  | { type: "focus-thread"; threadId: string };
 
 // ─── Method surface (renderer → main) ─────────────────────────────────────────
 
-/**
- * Every invokable method, keyed by dotted name. The shape mirrors the previous
- * REST surface 1:1 so the renderer's `api` object keeps its call signatures.
- */
+export interface CreateThreadInput extends PromptOptions {
+  projectId: string;
+  /** The first prompt. Also the source of the title when `title` is empty. */
+  prompt: string;
+  title?: string;
+  agentType: AgentType;
+  customCommand?: string;
+  mode: ThreadMode;
+  planMode: boolean;
+  /** The first prompt becomes the goal of a coordinator-led initiative. */
+  coordinator?: boolean;
+  /** Worktree threads: a Git ref or commit to fork from. Defaults to the project's base branch. */
+  baseBranch?: string;
+}
+
+export interface MoveToWorktreeOptions {
+  /** Defaults to HEAD in the project's checkout. */
+  startPoint?: string;
+  /** Defaults to true. */
+  carryChanges?: boolean;
+}
+
 export interface IpcMethods {
-  "agents.addComment": (
+  "agents.claude.path": () => string | null;
+  "agents.config": (
+    projectId: string,
+    agentType: AgentType,
+    customCommand?: string,
+  ) => AgentConfigOption[] | null;
+  "attachments.pick": () => PromptAttachment[];
+  "initiatives.handoffs": (coordinatorId: string, recipientId?: string) => InitiativeActivity[];
+  "initiatives.acknowledgeHandoff": (activityId: number) => void;
+  "initiatives.activity": (coordinatorId: string, before?: number) => InitiativeActivityPage;
+  "docs.create": (projectId: string, content: DocContent) => ProjectDoc;
+  "docs.history": (projectId: string, id: string) => DocRevision[];
+  "docs.list": (projectId: string) => ProjectDocSummary[];
+  "docs.read": (projectId: string, id: string, revision?: number) => ProjectDoc;
+  "docs.update": (
+    projectId: string,
+    id: string,
+    revision: number,
+    content: DocContent,
+  ) => ProjectDoc;
+  "integrations.codex.status": () => CodexStatus;
+  /**
+   * Integration methods take a `projectId`; `null` addresses the global scope, whose values
+   * every project inherits unless it overrides them.
+   */
+  "integrations.deleteConfig": (
+    provider: IntegrationProvider,
+    projectId: string | null,
+  ) => { ok: boolean };
+  "integrations.disconnectAccount": (provider: IntegrationProvider) => { ok: boolean };
+  "integrations.getConfig": (
+    provider: IntegrationProvider,
+    projectId: string | null,
+  ) => IntegrationConfig;
+  "integrations.github.listIssues": (projectId: string, state: GitHubIssueState) => GitHubIssue[];
+  "integrations.linear.listIssues": (projectId: string) => LinearIssue[];
+  "integrations.linear.listTeams": () => LinearTeam[];
+  "integrations.saveConfig": (
+    provider: IntegrationProvider,
+    data: Record<string, string>,
+    projectId: string | null,
+  ) => { ok: boolean };
+
+  /** Show the OS folder picker. Resolves null if the user cancels. */
+  "projects.pickDirectory": () => string | null;
+  /** Register the git repo containing `path`. Rejects if it is not one or already added. */
+  "projects.add": (path: string) => Project;
+  "projects.list": () => Project[];
+  /** Stop its agents and forget the project and its threads. Worktrees are removed. */
+  "projects.remove": (id: string) => void;
+  "projects.update": (id: string, data: { name?: string; baseBranch?: string }) => Project;
+
+  "remote.listBranches": (projectId: string) => { branches: GitBranchInfo[] };
+  /** Fast-forward the project's base branch from origin. */
+  "remote.pull": (projectId: string) => void;
+
+  "shell.create": (projectId: string) => { id: string; cwd: string };
+  "shell.kill": (id: string) => void;
+
+  "tasks.create": (data: { threadId: string; title: string; notes?: string }) => Task;
+  "tasks.delete": (id: string) => void;
+  /** Import external issues into a thread as `issue` tasks. Already-imported ones are skipped. */
+  "tasks.importIssues": (threadId: string, issues: IssueImport[]) => Task[];
+  /** Every task of every live thread. */
+  "tasks.list": () => Task[];
+  /**
+   * Move a task on the board. Moving to `in_progress` drives the thread's agent: it is sent
+   * "work on this task", queued behind a running turn.
+   */
+  "tasks.move": (id: string, status: TaskStatus, position?: number) => Task;
+  "tasks.update": (id: string, data: { title?: string; notes?: string }) => Task;
+
+  "threads.addComment": (
     id: string,
     filePath: string,
     side: "additions" | "deletions",
@@ -91,90 +188,42 @@ export interface IpcMethods {
     endLine: number,
     content: string,
   ) => DiffComment;
-  "agents.commit": (id: string, message?: string) => void;
-  "agents.createShell": (id: string) => { id: string; cwd: string };
-  "agents.deleteComment": (id: string, commentId: string) => void;
-  "agents.get": (id: string) => Agent;
-  "agents.getAcpState": (id: string) => AcpAgentState;
+  /** Stop the agent and hide the thread. Its worktree is kept so it can be restored. */
+  "threads.answerDecision": (id: string, decisionId: string, answer: DecisionAnswer) => void;
+  "threads.archive": (id: string) => Thread;
+  "threads.commit": (id: string) => void;
+  "threads.create": (input: CreateThreadInput) => Thread;
+  "threads.createShell": (id: string) => { id: string; cwd: string };
+  /** Stop the agent, remove the worktree and forget the thread. */
+  "threads.delete": (id: string) => void;
+  "threads.deleteComment": (id: string, commentId: string) => void;
+  /** Leave plan mode so the agent may edit. Plan-mode threads only. */
+  "threads.exitPlanMode": (id: string) => Thread;
+  "threads.getChat": (id: string) => ThreadChatState;
+  "threads.getDiff": (id: string) => DiffResult;
+  "threads.interrupt": (id: string) => void;
+  "threads.list": () => Thread[];
+  "threads.listArchived": () => Thread[];
+  "threads.listComments": (id: string) => DiffComment[];
+  "threads.markRead": (id: string) => void;
+  "threads.config": (id: string) => AgentConfigOption[] | null;
   /**
-   * Every agent referenced by a live ticket, in one call.
-   *
-   * Mirrors `tickets.list` (both exclude archived), so the two hydrate one consistent
-   * working set. Replaces fetching agents one-per-ticket, and lets the main process
-   * derive the Dock badge without N round-trips.
+   * Move a local thread into its own worktree, carrying uncommitted changes along and
+   * keeping the conversation.
    */
-  "agents.list": () => Agent[];
-  "agents.getDiff": (id: string) => DiffResult;
-  "agents.interrupt": (id: string) => void;
-  "agents.kill": (id: string) => void;
-  "agents.listComments": (id: string) => DiffComment[];
-  "agents.merge": (id: string) => MergeResult;
-  "agents.rebase": (id: string) => { success: boolean; conflicted: boolean; resolving: boolean };
-  "agents.restart": (id: string) => void;
-  "agents.sendInput": (id: string, input: string, clientId?: string) => void;
-  "agents.submitReview": (id: string) => { ok: boolean; message: string };
-
-  "integrations.codex.status": () => CodexStatus;
-  "integrations.deleteConfig": (provider: IntegrationProvider) => { ok: boolean };
-  "integrations.disconnectAccount": (provider: IntegrationProvider) => { ok: boolean };
-  "integrations.getConfig": (provider: IntegrationProvider) => IntegrationConfig;
-  "integrations.github.listIssues": (state: GitHubIssueState) => GitHubIssue[];
-  "integrations.linear.listIssues": () => LinearIssue[];
-  "integrations.linear.listTeams": () => LinearTeam[];
-  "integrations.saveConfig": (
-    provider: IntegrationProvider,
-    data: Record<string, string>,
-  ) => { ok: boolean };
-
-  "remote.clone": (config: RemoteConfig) => void;
-  "remote.detect": (path?: string) => RemoteConfig;
-  "remote.getBranch": () => { branch: string | null };
-  "remote.getConfig": () => RemoteConfig | null;
-  "remote.listBranches": () => { branches: GitBranchInfo[] };
-  "remote.pull": (localPath: string) => void;
-  "remote.push": (branch: string, localPath: string) => void;
-
-  "shell.create": () => { id: string; cwd: string };
-  "shell.kill": (id: string) => void;
-
-  "tickets.archive": (id: string) => Ticket;
-  /** Open a planning session in the repo, read-only, in plan mode. */
-  "planning.start": () => PlanningSessionState;
-  /** Send a turn. Resolves when the agent stops. */
-  "planning.send": (id: string, text: string) => void;
-  /** The most recent session, so the UI can reattach after a reload or restart. */
-  "planning.latest": () => PlanningSessionState | null;
-  /**
-   * Turn the captured plan into backlog tickets.
-   *
-   * Returns the created tickets. Dependencies between them come from the plan itself and are
-   * recorded as `ticket_dependencies` edges.
-   */
-  "planning.toTickets": (id: string) => Ticket[];
-  "tickets.create": (data: { title: string; description: string }) => Ticket;
-  "tickets.delete": (id: string) => void;
-  "tickets.list": () => Ticket[];
-  /** Every dependency edge on the board — the same shape ticketsToAutoStart and
-   * getUnresolvedBlockers (both in common/) consume, so the renderer can compute "is
-   * this ticket blocked" itself rather than needing a second, backend-only answer. */
-  "tickets.listDependencies": () => DependencyEdge[];
-  "tickets.listArchived": () => Ticket[];
-  "tickets.spawn": (
-    id: string,
-    agentType: AgentTypeArg,
-    customCommand?: string,
-  ) => { ticket: Ticket; agent: Agent | null };
-  "tickets.unarchive": (id: string) => Ticket;
-  "tickets.updateBaseBranch": (
-    id: string,
-    baseBranch: string,
-  ) => { ticket: Ticket | null; agent: Agent | null };
-  "tickets.updateStatus": (id: string, status: TicketStatus) => Ticket;
+  "threads.moveToWorktree": (id: string, options?: MoveToWorktreeOptions) => Thread;
+  "threads.rebase": (id: string) => { success: boolean; conflicted: boolean; resolving: boolean };
+  "threads.rename": (id: string, title: string) => Thread;
+  "threads.restart": (id: string) => void;
+  /** Send a prompt. Queued if a turn is running. */
+  "threads.send": (id: string, text: string, clientId?: string, options?: PromptOptions) => void;
+  "threads.setBaseBranch": (id: string, baseBranch: string) => Thread;
+  "threads.submitReview": (id: string) => { ok: boolean; message: string };
+  "threads.unarchive": (id: string) => Thread;
 }
 
 export type IntegrationProvider = "github" | "linear";
 export type GitHubIssueState = "open" | "closed" | "all";
-export type AgentTypeArg = "claude-code" | "codex" | "custom";
 
 export type IpcMethod = keyof IpcMethods;
 
@@ -194,26 +243,17 @@ export type IpcHandlers = {
 
 /** Set of valid method names, for validating untrusted renderer input in main. */
 export const IPC_METHOD_NAMES: readonly IpcMethod[] = [
-  "agents.addComment",
-  "agents.commit",
-  "agents.createShell",
-  "agents.deleteComment",
-  "agents.get",
-  "agents.getAcpState",
-  "agents.getDiff",
-  "agents.interrupt",
-  "agents.kill",
-  "agents.list",
-  "agents.listComments",
-  "planning.latest",
-  "planning.send",
-  "planning.start",
-  "planning.toTickets",
-  "agents.merge",
-  "agents.rebase",
-  "agents.restart",
-  "agents.sendInput",
-  "agents.submitReview",
+  "agents.claude.path",
+  "agents.config",
+  "attachments.pick",
+  "initiatives.activity",
+  "initiatives.handoffs",
+  "initiatives.acknowledgeHandoff",
+  "docs.create",
+  "docs.history",
+  "docs.list",
+  "docs.read",
+  "docs.update",
   "integrations.codex.status",
   "integrations.deleteConfig",
   "integrations.disconnectAccount",
@@ -222,25 +262,46 @@ export const IPC_METHOD_NAMES: readonly IpcMethod[] = [
   "integrations.linear.listIssues",
   "integrations.linear.listTeams",
   "integrations.saveConfig",
-  "remote.clone",
-  "remote.detect",
-  "remote.getBranch",
-  "remote.getConfig",
+  "projects.add",
+  "projects.list",
+  "projects.pickDirectory",
+  "projects.remove",
+  "projects.update",
   "remote.listBranches",
   "remote.pull",
-  "remote.push",
   "shell.create",
   "shell.kill",
-  "tickets.archive",
-  "tickets.create",
-  "tickets.delete",
-  "tickets.list",
-  "tickets.listArchived",
-  "tickets.listDependencies",
-  "tickets.spawn",
-  "tickets.unarchive",
-  "tickets.updateBaseBranch",
-  "tickets.updateStatus",
+  "tasks.create",
+  "tasks.delete",
+  "tasks.importIssues",
+  "tasks.list",
+  "tasks.move",
+  "tasks.update",
+  "threads.addComment",
+  "threads.answerDecision",
+  "threads.archive",
+  "threads.commit",
+  "threads.create",
+  "threads.createShell",
+  "threads.delete",
+  "threads.deleteComment",
+  "threads.exitPlanMode",
+  "threads.getChat",
+  "threads.getDiff",
+  "threads.interrupt",
+  "threads.list",
+  "threads.listArchived",
+  "threads.listComments",
+  "threads.markRead",
+  "threads.config",
+  "threads.moveToWorktree",
+  "threads.rebase",
+  "threads.rename",
+  "threads.restart",
+  "threads.send",
+  "threads.setBaseBranch",
+  "threads.submitReview",
+  "threads.unarchive",
 ] as const;
 
 // ─── Bridge surface (what preload exposes on window) ───────────────────────────

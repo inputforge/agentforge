@@ -1,10 +1,11 @@
 # AgentForge Docs
 
-AgentForge is a Kanban board that spawns AI coding agents in isolated git worktrees — one agent per ticket.
+AgentForge runs AI coding agents as threads across your repositories and tracks their work
+as tasks on one board.
 
 ## Guides
 
-- [Quickstart](./quickstart.md) — Install, connect a repo, and run your first agent
-- [Workflow](./workflow.md) — Tickets, columns, agents, review, and merge
+- [Quickstart](./quickstart.md) — Install, add a repo, and start your first thread
+- [Workflow](./workflow.md) — Threads, tasks, the board, and review
 - [Agents](./agents.md) — Supported agents, prompting tips, and how worktrees work
-- [Configuration](./configuration.md) — Repository setup, environment variables, and data storage
+- [Configuration](./configuration.md) — Projects, environment variables, and data storage

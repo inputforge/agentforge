@@ -1,112 +1,123 @@
-import { Archive, RotateCcw, X } from "lucide-react";
-import { useCallback, type MouseEvent } from "react";
+import { Archive, ArchiveRestore, Trash2, X } from "lucide-react";
+import { useCallback, useMemo, useState, type MouseEvent } from "react";
 
+import { relativeTime } from "../lib/relativeTime";
 import { useStore } from "../store";
+import { ProjectTag } from "./projects/ProjectTag";
+import { EmptyState } from "./ui/EmptyState";
 
-interface Props {
-  onClose: () => void;
-}
-
-export function ArchiveDrawer({ onClose }: Props) {
-  const { archivedTickets, isFetchingArchived, unarchiveTicket } = useStore();
+export function ArchiveDrawer({ onClose }: { onClose: () => void }) {
+  const allArchived = useStore((s) => s.archivedThreads);
+  const selectedProjectId = useStore((s) => s.selectedProjectId);
+  const unarchiveThread = useStore((s) => s.unarchiveThread);
+  const deleteThread = useStore((s) => s.deleteThread);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const archived = useMemo(
+    () =>
+      selectedProjectId === null
+        ? allArchived
+        : allArchived.filter((t) => t.projectId === selectedProjectId),
+    [allArchived, selectedProjectId],
+  );
   const titleId = "archive-drawer-title";
 
-  const handleUnarchive = useCallback(
+  const handleRestore = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
       const id = e.currentTarget.dataset.id;
-      if (id) unarchiveTicket(id);
+      if (id) {
+        void unarchiveThread(id);
+      }
     },
-    [unarchiveTicket],
+    [unarchiveThread],
+  );
+  const handleDelete = useCallback(
+    (e: MouseEvent<HTMLButtonElement>) => {
+      const id = e.currentTarget.dataset.id;
+      if (!id) {
+        return;
+      }
+      if (confirmDelete !== id) {
+        setConfirmDelete(id);
+        return;
+      }
+      setConfirmDelete(null);
+      void deleteThread(id);
+    },
+    [confirmDelete, deleteThread],
   );
 
   return (
     <>
-      {/* Backdrop */}
-      <div aria-hidden="true" className="fixed inset-0 bg-black/50 z-40" onClick={onClose} />
-
-      {/* Drawer */}
+      <div aria-hidden="true" className="fixed inset-0 bg-sidebar/70 z-40" onClick={onClose} />
       <div
         aria-labelledby={titleId}
         aria-modal="true"
-        className="fixed right-0 top-0 bottom-0 w-[400px] z-50 flex flex-col bg-forge-panel border-l border-forge-border shadow-2xl"
+        className="fixed right-0 top-0 bottom-0 w-100 z-50 flex flex-col bg-sidebar border-l border-line shadow-overlay"
         role="dialog"
       >
-        {/* Header */}
-        <div className="flex items-center justify-between px-4 py-3 border-b border-forge-border flex-shrink-0">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-line flex-shrink-0">
           <div className="flex items-center gap-2">
-            <Archive size={14} className="text-forge-amber" strokeWidth={1.5} />
-            <span
-              className="text-xs uppercase tracking-widest font-semibold text-forge-amber"
-              id={titleId}
-            >
-              ARCHIVE
+            <Archive size={16} className="text-fg-muted" />
+            <span className="text-base font-semibold text-fg-strong" id={titleId}>
+              Archived threads
             </span>
-            {!isFetchingArchived && (
-              <span className="text-forge-text-muted text-xs">[{archivedTickets.length}]</span>
-            )}
+            <span className="tag bg-hover text-fg-muted">{archived.length}</span>
           </div>
           <button
             aria-label="Close archive drawer"
-            className="text-forge-text-muted hover:text-forge-text transition-colors"
+            className="text-fg-faint hover:text-fg transition-colors"
             onClick={onClose}
             type="button"
           >
-            <X size={14} strokeWidth={1.5} />
+            <X size={16} strokeWidth={1.5} />
           </button>
         </div>
 
-        {/* Body */}
         <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-2">
-          {isFetchingArchived && (
-            <div className="flex items-center justify-center h-32">
-              <span className="text-forge-text-muted text-xs uppercase tracking-widest">
-                LOADING...
-              </span>
-            </div>
+          {archived.length === 0 && (
+            <EmptyState
+              title="No archived threads"
+              hint="Archiving a thread moves it out of the sidebar and keeps it here to restore."
+            />
           )}
-
-          {!isFetchingArchived && archivedTickets.length === 0 && (
-            <div className="flex flex-col items-center justify-center h-32 gap-2">
-              <Archive size={24} className="text-forge-text-muted" strokeWidth={1} />
-              <span className="text-forge-text-muted text-xs uppercase tracking-widest">
-                NO ARCHIVED TICKETS
-              </span>
-            </div>
-          )}
-
-          {!isFetchingArchived &&
-            archivedTickets.map((ticket) => (
-              <div key={ticket.id} className="forge-surface group">
-                <div className="flex items-start justify-between gap-2 px-3 pt-2.5 pb-1">
-                  <p className="text-forge-text-bright text-xs leading-snug font-medium flex-1">
-                    {ticket.title}
-                  </p>
+          {archived.map((thread) => (
+            <div key={thread.id} className="card group px-3 py-3 flex flex-col gap-2">
+              <p className="text-fg-strong text-sm font-medium">{thread.title}</p>
+              <div className="flex items-center gap-2">
+                <ProjectTag projectId={thread.projectId} />
+                <span className="text-fg-faint text-xs">
+                  {thread.mode === "worktree" ? thread.branch : "local"}
+                </span>
+                <span className="text-fg-faint text-xs">
+                  {relativeTime(thread.archivedAt ?? thread.updatedAt)}
+                </span>
+                <div className="ml-auto flex items-center gap-2">
                   <button
-                    className="text-forge-text-muted hover:text-forge-green transition-colors opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 focus:opacity-100 flex-shrink-0 flex items-center gap-1"
-                    data-id={ticket.id}
-                    onClick={handleUnarchive}
-                    title="Restore ticket"
+                    className="text-fg-faint hover:text-success transition-colors flex items-center gap-1"
+                    data-id={thread.id}
+                    onClick={handleRestore}
+                    title="Restore thread"
                     type="button"
                   >
-                    <RotateCcw size={12} strokeWidth={1.5} />
-                    <span className="text-xs uppercase tracking-widest">RESTORE</span>
+                    <ArchiveRestore size={16} strokeWidth={1.5} />
+                    <span className="text-xs">Restore</span>
+                  </button>
+                  <button
+                    className="text-fg-faint hover:text-danger transition-colors flex items-center gap-1"
+                    data-id={thread.id}
+                    onClick={handleDelete}
+                    title="Delete the thread and its worktree"
+                    type="button"
+                  >
+                    <Trash2 size={16} strokeWidth={1.5} />
+                    {confirmDelete === thread.id && (
+                      <span className="text-xs text-danger">Delete?</span>
+                    )}
                   </button>
                 </div>
-                <div className="px-3 pb-3">
-                  {ticket.description && (
-                    <p className="text-forge-text-dim text-xs leading-relaxed line-clamp-2 mb-2">
-                      {ticket.description}
-                    </p>
-                  )}
-                  <div className="flex items-center justify-between">
-                    <span className="text-forge-text-muted text-xs uppercase tracking-widest">
-                      {ticket.status}
-                    </span>
-                    <span className="text-forge-text-muted text-xs">#{ticket.id.slice(0, 6)}</span>
-                  </div>
-                </div>
               </div>
-            ))}
+            </div>
+          ))}
         </div>
       </div>
     </>

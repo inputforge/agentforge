@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022"],
+    "lib": ["ES2023"],
     "strict": true,
     "skipLibCheck": true,
     // This process is Electron's main (Node 24.18.0 / ABI 148). Restrict globals

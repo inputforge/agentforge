@@ -8,7 +8,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,14 +16,16 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
+import type { Thread } from "../../common/types.ts";
 import {
-  agentStmts,
   closeDb,
   diffCommentStmts,
+  GLOBAL_SCOPE,
   initDb,
   integrationStmts,
-  remoteStmts,
-  ticketStmts,
+  projectStmts,
+  taskStmts,
+  threadStmts,
 } from "./database.ts";
 import { migrations } from "./migrations/index.ts";
 import {
@@ -35,14 +37,14 @@ import {
 
 const tempDirs: string[] = [];
 
-function makeRepo(): string {
+function makeDataDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "agentforge-db-"));
   tempDirs.push(dir);
   return dir;
 }
 
-function dbFile(repoPath: string): string {
-  return join(repoPath, ".agentforge/data/agentforge.db");
+function dbFile(dataDir: string): string {
+  return join(dataDir, "agentforge.db");
 }
 
 /**
@@ -63,33 +65,64 @@ function inspect<T>(repoPath: string, fn: (db: DatabaseSync) => T): T {
   }
 }
 
-function seedTicket(
-  id = "t1",
-  overrides: Partial<{ $createdAt: number; $status: string; $title: string }> = {},
-): void {
-  ticketStmts.insert.run({
-    $baseBranch: "main",
-    $createdAt: 1000,
-    $description: "desc",
-    $id: id,
-    $status: "backlog",
-    $title: "title",
-    $updatedAt: 1000,
-    ...overrides,
+function seedProject(id = "p1", name = "one"): void {
+  projectStmts.insert.run({
+    baseBranch: "main",
+    createdAt: 1,
+    id,
+    localPath: `/repos/${id}`,
+    name,
+    repoUrl: `git@github.com:acme/${name}.git`,
   });
 }
 
-function seedAgent(id = "a1", ticketId = "t1"): void {
-  agentStmts.insert.run({
-    $baseBranch: "main",
-    $branch: `agent/${ticketId}`,
-    $command: "claude",
-    $id: id,
-    $startedAt: 2000,
-    $status: "running",
-    $ticketId: ticketId,
-    $type: "claude-code",
-    $worktreePath: `/tmp/wt/${ticketId}`,
+function makeThread(id = "th1", overrides: Partial<Thread> = {}): Thread {
+  return {
+    agentType: "claude-code",
+    archivedAt: null,
+    assignment: null,
+    baseBranch: null,
+    branch: null,
+    command: "claude-agent-acp",
+    createdAt: 1000,
+    cwd: "/repos/p1",
+    id,
+    initiative: null,
+    mode: "local",
+    planMode: false,
+    projectId: "p1",
+    sessionId: null,
+    status: "idle",
+    title: "title",
+    unread: false,
+    updatedAt: 1000,
+    ...overrides,
+  };
+}
+
+/** Threads need a project; the default one is seeded on first use. */
+function seedThread(id = "th1", overrides: Partial<Thread> = {}): Thread {
+  if (!overrides.projectId && !projectStmts.get.get("p1")) {
+    seedProject();
+  }
+  const thread = makeThread(id, overrides);
+  threadStmts.insert(thread);
+  return thread;
+}
+
+function seedTask(id: string, threadId = "th1", position = 0): void {
+  taskStmts.insert({
+    createdAt: 1,
+    externalRef: null,
+    externalUrl: null,
+    id,
+    notes: "",
+    position,
+    source: "user",
+    status: "todo",
+    threadId,
+    title: id,
+    updatedAt: 1,
   });
 }
 
@@ -105,20 +138,20 @@ describe("initDb", () => {
     // The packaged Electron app is launched from the Finder with cwd "/", so an
     // import-time mkdir would target "/.agentforge" and fail before any code can
     // intervene. Import the module in a child process and assert it touches nothing.
-    const probe = makeRepo();
+    const probe = makeDataDir();
     const modulePath = fileURLToPath(new URL("./database.ts", import.meta.url));
 
     execFileSync(
       process.execPath,
       ["--input-type=module", "-e", `await import(${JSON.stringify(modulePath)});`],
-      { cwd: probe, env: { ...process.env, REPO_PATH: probe }, stdio: "pipe" },
+      { cwd: probe, stdio: "pipe" },
     );
 
-    expect(existsSync(join(probe, ".agentforge"))).toBe(false);
+    expect(readdirSync(probe)).toStrictEqual([]);
   });
 
   test("creates the database, applies pragmas and migrations", () => {
-    const repo = makeRepo();
+    const repo = makeDataDir();
     initDb(repo);
 
     expect(existsSync(dbFile(repo))).toBe(true);
@@ -138,7 +171,7 @@ describe("initDb", () => {
   });
 
   test("applies every migration once and is a no-op on the second run", () => {
-    const repo = makeRepo();
+    const repo = makeDataDir();
     initDb(repo);
 
     const readApplied = (): { applied_at: number; name: string }[] =>
@@ -162,30 +195,30 @@ describe("initDb", () => {
   });
 
   test("rejects a second open and rejects statements once closed", () => {
-    const repo = makeRepo();
+    const repo = makeDataDir();
     initDb(repo);
     expect(() => initDb(repo)).toThrow(/already open/);
 
     closeDb();
-    expect(() => ticketStmts.list.all()).toThrow(/not open/);
+    expect(() => threadStmts.list()).toThrow(/not open/);
   });
 
   test("drops cached statements when the database is swapped", () => {
     // The statement cache is keyed by SQL text only; if it survived a reopen it
     // would hand back statements bound to the closed database.
-    const first = makeRepo();
+    const first = makeDataDir();
     initDb(first);
-    seedTicket("t1");
-    expect(ticketStmts.list.all().length).toBe(1);
+    seedThread("t1");
+    expect(threadStmts.list().length).toBe(1);
 
     closeDb();
-    const second = makeRepo();
+    const second = makeDataDir();
     initDb(second);
 
-    expect(ticketStmts.list.all()).toStrictEqual([]);
-    seedTicket("t2");
-    expect(ticketStmts.get.get("t2")?.id).toBe("t2");
-    expect(ticketStmts.get.get("t1")).toBe(null);
+    expect(threadStmts.list()).toStrictEqual([]);
+    seedThread("t2");
+    expect(threadStmts.get("t2")?.id).toBe("t2");
+    expect(threadStmts.get("t1")).toBe(null);
   });
 });
 
@@ -193,7 +226,7 @@ describe("statements", () => {
   let repo: string;
 
   beforeEach(() => {
-    repo = makeRepo();
+    repo = makeDataDir();
     initDb(repo);
   });
 
@@ -204,281 +237,215 @@ describe("statements", () => {
     }
   });
 
-  test("round-trips a ticket through $-prefixed named parameters", () => {
-    seedTicket("t1", { $title: "Fix login" });
+  test("round-trips a thread, mapping integer flags to booleans", () => {
+    const thread = seedThread("th1", { planMode: true, title: "Fix login" });
 
-    // Proves node:sqlite binds "$foo" keys verbatim.
-    expect(ticketStmts.get.get("t1")).toStrictEqual({
-      agentId: null,
-      archivedAt: null,
-      baseBranch: "main",
-      branch: null,
-      createdAt: 1000,
-      description: "desc",
-      id: "t1",
-      status: "backlog",
-      title: "Fix login",
-      updatedAt: 1000,
-      worktree: null,
-    });
-    expect(ticketStmts.get.get("missing")).toBe(null);
+    expect(threadStmts.get("th1")).toStrictEqual(thread);
+    expect(Object.getPrototypeOf(threadStmts.get("th1"))).toBe(Object.prototype);
+    expect(threadStmts.get("missing")).toBe(null);
   });
 
-  test("updates, links and deletes tickets", () => {
-    seedTicket("t1");
+  test("updates thread fields", () => {
+    seedThread("th1");
 
-    ticketStmts.updateTitle.run({ $id: "t1", $title: "renamed", $updatedAt: 1100 });
-    ticketStmts.updateStatus.run({ $id: "t1", $status: "in-progress", $updatedAt: 1200 });
-    ticketStmts.updateBaseBranch.run({ $baseBranch: "develop", $id: "t1", $updatedAt: 1400 });
-    ticketStmts.linkAgent.run({
-      $agentId: "a1",
-      $branch: "agent/t1",
-      $ticketId: "t1",
-      $updatedAt: 1500,
-      $worktree: "/tmp/wt/t1",
-    });
+    threadStmts.setTitle("th1", "renamed");
+    threadStmts.setStatus("th1", "running");
+    threadStmts.setUnread("th1", true);
+    threadStmts.setSessionId("th1", "sess-1");
+    threadStmts.setPlanMode("th1", true);
+    threadStmts.setWorktree("th1", "/repos/p1/.agentforge/worktrees/th1", "agent/th1", "main");
+    threadStmts.setBaseBranch("th1", "develop");
 
-    const ticket = ticketStmts.get.get("t1");
-    expect(ticket?.title).toBe("renamed");
-    expect(ticket?.status).toBe("in-progress");
-    expect(ticket?.baseBranch).toBe("develop");
-    expect(ticket?.agentId).toBe("a1");
-    expect(ticket?.branch).toBe("agent/t1");
-    expect(ticket?.worktree).toBe("/tmp/wt/t1");
-    expect(ticket?.updatedAt).toBe(1500);
-
-    ticketStmts.delete.run("t1");
-    expect(ticketStmts.get.get("t1")).toBe(null);
-  });
-
-  test("lists tickets newest first, excluding archived ones", () => {
-    seedTicket("old", { $createdAt: 1 });
-    ticketStmts.insert.run({
-      $baseBranch: null,
-      $createdAt: 5000,
-      $description: "",
-      $id: "new",
-      $status: "backlog",
-      $title: "newer",
-      $updatedAt: 5000,
-    });
-
-    expect(ticketStmts.list.all().map((t) => t.id)).toStrictEqual(["new", "old"]);
-
-    ticketStmts.archive.run({ $archivedAt: 6000, $id: "new" });
-    expect(ticketStmts.list.all().map((t) => t.id)).toStrictEqual(["old"]);
-    expect(ticketStmts.listArchived.all().map((t) => t.id)).toStrictEqual(["new"]);
-  });
-
-  test("archive is idempotent: second archive reports 0 changes", () => {
-    seedTicket("t1");
-
-    const first = ticketStmts.archive.run({ $archivedAt: 7000, $id: "t1" });
-    expect(first.changes).toBe(1);
-    // The cast in q() claims plain numbers — no bigint leaks through.
-    expect(typeof first.changes).toBe("number");
-
-    const second = ticketStmts.archive.run({ $archivedAt: 8000, $id: "t1" });
-    expect(second.changes).toBe(0);
-
-    // The no-op must not have moved archived_at.
-    expect(ticketStmts.listArchived.all()[0]?.archivedAt).toBe(7000);
-    expect(ticketStmts.archive.run({ $archivedAt: 9000, $id: "missing" }).changes).toBe(0);
-  });
-
-  test("unarchive is idempotent: second unarchive reports 0 changes", () => {
-    seedTicket("t1");
-    ticketStmts.archive.run({ $archivedAt: 7000, $id: "t1" });
-
-    const first = ticketStmts.unarchive.run({ $id: "t1", $updatedAt: 8000 });
-    expect(first.changes).toBe(1);
-
-    const second = ticketStmts.unarchive.run({ $id: "t1", $updatedAt: 9000 });
-    expect(second.changes).toBe(0);
-
-    expect(ticketStmts.get.get("t1")?.archivedAt).toBe(null);
-    expect(ticketStmts.get.get("t1")?.updatedAt).toBe(8000);
-    expect(ticketStmts.unarchive.run({ $id: "missing", $updatedAt: 9000 }).changes).toBe(0);
-  });
-
-  test("round-trips an agent", () => {
-    seedTicket("t1");
-    seedAgent("a1", "t1");
-
-    expect(agentStmts.get.get("a1")).toStrictEqual({
-      baseBranch: "main",
-      branch: "agent/t1",
-      command: "claude",
-      endedAt: null,
-      id: "a1",
-      pid: null,
-      sessionId: null,
-      startedAt: 2000,
-      status: "running",
-      ticketId: "t1",
-      type: "claude-code",
-      worktreePath: "/tmp/wt/t1",
-    });
-    expect(agentStmts.get.get("nope")).toBe(null);
-    expect(agentStmts.listRunning.all().map((a) => a.id)).toStrictEqual(["a1"]);
-    expect(agentStmts.listByTicket.all("t1").map((a) => a.id)).toStrictEqual(["a1"]);
-  });
-
-  test("updates agent pid, base branch, status and session id", () => {
-    seedTicket("t1");
-    seedAgent("a1", "t1");
-
-    agentStmts.updatePid.run({ $id: "a1", $pid: 4242 });
-    agentStmts.updateBaseBranch.run({ $baseBranch: "release", $id: "a1" });
-    agentStmts.updateSessionId.run({ $id: "a1", $sessionId: "sess-1" });
-    // updateSessionId only fills a NULL session_id.
-    agentStmts.updateSessionId.run({ $id: "a1", $sessionId: "sess-2" });
-
-    let agent = agentStmts.get.get("a1");
-    expect(agent?.pid).toBe(4242);
-    expect(agent?.baseBranch).toBe("release");
-    expect(agent?.sessionId).toBe("sess-1");
-
-    agentStmts.overwriteSessionId.run({ $id: "a1", $sessionId: "sess-3" });
-    agentStmts.updateStatus.run({ $endedAt: 3000, $id: "a1", $status: "exited" });
-
-    agent = agentStmts.get.get("a1");
-    expect(agent?.sessionId).toBe("sess-3");
-    expect(agent?.status).toBe("exited");
-    expect(agent?.endedAt).toBe(3000);
-    expect(agentStmts.listRunning.all()).toStrictEqual([]);
-
-    // Null binding through a named parameter.
-    agentStmts.updateStatus.run({ $endedAt: null, $id: "a1", $status: "running" });
-    expect(agentStmts.get.get("a1")?.endedAt).toBe(null);
-  });
-
-  test("saves and loads opaque agent state", () => {
-    seedTicket("t1");
-    seedAgent("a1", "t1");
-
-    expect(agentStmts.loadAgentState.get("a1")).toBe(null);
-    agentStmts.saveAgentState.run({ $agentState: '{"turns":3}', $id: "a1" });
-    expect(agentStmts.loadAgentState.get("a1")).toBe('{"turns":3}');
-    expect(agentStmts.loadAgentState.get("missing")).toBe(null);
-  });
-
-  test("round-trips remote config and upserts over the existing row", () => {
-    expect(remoteStmts.get.get()).toBe(null);
-
-    remoteStmts.upsert.run({
-      $baseBranch: "main",
-      $localPath: "/repos/one",
-      $repoUrl: "git@github.com:acme/one.git",
-    });
-    expect(remoteStmts.get.get()).toStrictEqual({
-      baseBranch: "main",
-      localPath: "/repos/one",
-      repoUrl: "git@github.com:acme/one.git",
-    });
-
-    remoteStmts.upsert.run({
-      $baseBranch: "develop",
-      $localPath: "/repos/two",
-      $repoUrl: "git@github.com:acme/two.git",
-    });
-    expect(remoteStmts.get.get()).toStrictEqual({
+    expect(threadStmts.get("th1")).toMatchObject({
       baseBranch: "develop",
-      localPath: "/repos/two",
-      repoUrl: "git@github.com:acme/two.git",
+      branch: "agent/th1",
+      cwd: "/repos/p1/.agentforge/worktrees/th1",
+      mode: "worktree",
+      planMode: true,
+      sessionId: "sess-1",
+      status: "running",
+      title: "renamed",
+      unread: true,
     });
-    const rowCount = inspect(
-      repo,
-      (db) => db.prepare("SELECT COUNT(*) AS n FROM remote_config").get() as { n: number },
-    );
-    expect(rowCount.n).toBe(1);
+    expect(threadStmts.listRunning().map((t) => t.id)).toStrictEqual(["th1"]);
 
-    // Rows must reach callers as ordinary objects, not [Object: null prototype].
-    expect(Object.getPrototypeOf(remoteStmts.get.get())).toBe(Object.prototype);
+    expect(threadStmts.loadChatState("th1")).toBe(null);
+    threadStmts.saveChatState("th1", '{"messages":[]}');
+    expect(threadStmts.loadChatState("th1")).toBe('{"messages":[]}');
   });
 
-  test("round-trips integration config through positional parameters", () => {
-    expect(integrationStmts.get("github", "token")).toBe(null);
-    expect(integrationStmts.getAll("github")).toStrictEqual({});
+  test("archive and unarchive are idempotent and move threads between lists", () => {
+    seedThread("a", { updatedAt: 1 });
+    seedThread("b", { unread: true, updatedAt: 2 });
 
-    integrationStmts.set("github", "token", "ghp_1");
-    integrationStmts.set("github", "owner", "acme");
-    integrationStmts.set("linear", "token", "lin_1");
+    expect(threadStmts.list().map((t) => t.id)).toStrictEqual(["b", "a"]);
 
-    expect(integrationStmts.get("github", "token")).toBe("ghp_1");
-    expect(integrationStmts.getAll("github")).toStrictEqual({ owner: "acme", token: "ghp_1" });
+    expect(threadStmts.archive("b", 7000).changes).toBe(1);
+    expect(threadStmts.archive("b", 8000).changes).toBe(0);
+    expect(threadStmts.list().map((t) => t.id)).toStrictEqual(["a"]);
+    expect(threadStmts.listArchived()[0]).toMatchObject({
+      archivedAt: 7000,
+      id: "b",
+      unread: false,
+    });
 
-    integrationStmts.set("github", "token", "ghp_2");
-    expect(integrationStmts.get("github", "token")).toBe("ghp_2");
+    expect(threadStmts.unarchive("b").changes).toBe(1);
+    expect(threadStmts.unarchive("b").changes).toBe(0);
+    expect(threadStmts.get("b")?.archivedAt).toBe(null);
+  });
 
-    integrationStmts.deleteAll("github");
-    expect(integrationStmts.getAll("github")).toStrictEqual({});
-    expect(integrationStmts.getAll("linear")).toStrictEqual({ token: "lin_1" });
+  test("orders tasks by position and joins in the project", () => {
+    seedThread("th1");
+    seedTask("second", "th1", 1);
+    seedTask("first", "th1", 0);
+
+    expect(taskStmts.listByThread("th1").map((t) => t.id)).toStrictEqual(["first", "second"]);
+    expect(taskStmts.get("first")?.projectId).toBe("p1");
+    expect(taskStmts.nextPosition("th1")).toBe(2);
+    expect(taskStmts.nextPosition("empty")).toBe(0);
+
+    taskStmts.update("second", { notes: "n", position: -1, status: "done", title: "moved" });
+    expect(taskStmts.listByThread("th1").map((t) => t.id)).toStrictEqual(["second", "first"]);
+    expect(taskStmts.get("second")).toMatchObject({ notes: "n", status: "done", title: "moved" });
+
+    taskStmts.delete("first");
+    expect(taskStmts.listByThread("th1").map((t) => t.id)).toStrictEqual(["second"]);
+  });
+
+  test("lists tasks of live threads only", () => {
+    seedThread("live");
+    seedThread("gone");
+    seedTask("t1", "live");
+    seedTask("t2", "gone");
+    threadStmts.archive("gone", 1);
+
+    expect(taskStmts.list().map((t) => t.id)).toStrictEqual(["t1"]);
+  });
+
+  test("rejects an unknown task status", () => {
+    seedThread("th1");
+    seedTask("t1");
+    expect(() =>
+      taskStmts.update("t1", {
+        notes: "",
+        position: 0,
+        status: "blocked" as "todo",
+        title: "t",
+      }),
+    ).toThrow(/CHECK/);
+  });
+
+  test("round-trips projects, sorted by name, as ordinary objects", () => {
+    expect(projectStmts.list.all()).toStrictEqual([]);
+
+    seedProject("p2", "Zeta");
+    seedProject("p1", "alpha");
+
+    expect(projectStmts.list.all().map((p) => p.name)).toStrictEqual(["alpha", "Zeta"]);
+    expect(projectStmts.get.get("p1")).toStrictEqual({
+      baseBranch: "main",
+      createdAt: 1,
+      id: "p1",
+      localPath: "/repos/p1",
+      name: "alpha",
+      repoUrl: "git@github.com:acme/alpha.git",
+    });
+    expect(projectStmts.getByPath.get("/repos/p2")?.id).toBe("p2");
+    expect(projectStmts.getByPath.get("/repos/missing")).toBe(null);
+    expect(Object.getPrototypeOf(projectStmts.list.all()[0])).toBe(Object.prototype);
+
+    projectStmts.update.run({ $baseBranch: "develop", $id: "p1", $name: "renamed" });
+    expect(projectStmts.get.get("p1")).toMatchObject({ baseBranch: "develop", name: "renamed" });
+  });
+
+  test("rejects a second project at the same path", () => {
+    seedProject("p1");
+    expect(() =>
+      projectStmts.insert.run({
+        baseBranch: "main",
+        createdAt: 2,
+        id: "p-dup",
+        localPath: "/repos/p1",
+        name: "dup",
+        repoUrl: "",
+      }),
+    ).toThrow(/UNIQUE/);
+  });
+
+  test("deleting a project cascades through its threads and tasks only", () => {
+    seedProject("p1");
+    seedProject("p2", "two");
+    seedThread("th1");
+    seedThread("th2", { projectId: "p2" });
+    seedTask("t1", "th1");
+
+    expect(threadStmts.listByProject("p1").map((t) => t.id)).toStrictEqual(["th1"]);
+
+    projectStmts.delete.run("p1");
+
+    expect(threadStmts.get("th1")).toBe(null);
+    expect(taskStmts.get("t1")).toBe(null);
+    expect(threadStmts.get("th2")?.projectId).toBe("p2");
+  });
+
+  test("keeps integration config separate per scope and provider", () => {
+    expect(integrationStmts.getAll(GLOBAL_SCOPE, "github")).toStrictEqual({});
+
+    integrationStmts.set(GLOBAL_SCOPE, "github", "owner", "acme");
+    integrationStmts.set(GLOBAL_SCOPE, "linear", "teamId", "T1");
+    integrationStmts.set("p1", "github", "owner", "other");
+    integrationStmts.set("p1", "github", "repo", "thing");
+
+    expect(integrationStmts.getAll(GLOBAL_SCOPE, "github")).toStrictEqual({ owner: "acme" });
+    expect(integrationStmts.getAll("p1", "github")).toStrictEqual({
+      owner: "other",
+      repo: "thing",
+    });
+
+    integrationStmts.set("p1", "github", "owner", "third");
+    expect(integrationStmts.getAll("p1", "github").owner).toBe("third");
+
+    integrationStmts.deleteAll("p1", "github");
+    expect(integrationStmts.getAll("p1", "github")).toStrictEqual({});
+    expect(integrationStmts.getAll(GLOBAL_SCOPE, "github")).toStrictEqual({ owner: "acme" });
+
+    integrationStmts.set("p1", "linear", "teamId", "T2");
+    integrationStmts.deleteScope("p1");
+    expect(integrationStmts.getAll("p1", "linear")).toStrictEqual({});
+    expect(integrationStmts.getAll(GLOBAL_SCOPE, "linear")).toStrictEqual({ teamId: "T1" });
   });
 
   test("round-trips diff comments", () => {
-    seedTicket("t1");
-    seedAgent("a1", "t1");
+    seedThread("th1");
+    const comment = {
+      content: "nit: rename",
+      createdAt: 4000,
+      endLine: 12,
+      filePath: "src/index.ts",
+      id: "c1",
+      side: "additions" as const,
+      startLine: 10,
+      threadId: "th1",
+    };
+    diffCommentStmts.insert(comment);
 
-    diffCommentStmts.insert.run({
-      $agentId: "a1",
-      $content: "nit: rename",
-      $createdAt: 4000,
-      $endLine: 12,
-      $filePath: "src/index.ts",
-      $id: "c1",
-      $side: "additions",
-      $startLine: 10,
-    });
-
-    const comments = diffCommentStmts.listByAgent.all("a1");
-    expect(comments).toStrictEqual([
-      {
-        agentId: "a1",
-        content: "nit: rename",
-        createdAt: 4000,
-        endLine: 12,
-        filePath: "src/index.ts",
-        id: "c1",
-        side: "additions",
-        startLine: 10,
-      },
-    ]);
+    const comments = diffCommentStmts.listByThread("th1");
+    expect(comments).toStrictEqual([comment]);
     expect(Object.getPrototypeOf(comments[0])).toBe(Object.prototype);
 
-    diffCommentStmts.delete.run("c1", "other-agent");
-    expect(diffCommentStmts.listByAgent.all("a1").length, "delete is scoped to its agent").toBe(1);
+    diffCommentStmts.delete("c1", "other-thread");
+    expect(diffCommentStmts.listByThread("th1").length, "delete is scoped to its thread").toBe(1);
 
-    diffCommentStmts.delete.run("c1", "a1");
-    expect(diffCommentStmts.listByAgent.all("a1")).toStrictEqual([]);
+    diffCommentStmts.delete("c1", "th1");
+    expect(diffCommentStmts.listByThread("th1")).toStrictEqual([]);
 
-    diffCommentStmts.insert.run({
-      $agentId: "a1",
-      $content: "another",
-      $createdAt: 5000,
-      $endLine: 2,
-      $filePath: "src/other.ts",
-      $id: "c2",
-      $side: "deletions",
-      $startLine: 1,
-    });
-    diffCommentStmts.deleteByAgent.run("a1");
-    expect(diffCommentStmts.listByAgent.all("a1")).toStrictEqual([]);
+    diffCommentStmts.insert({ ...comment, id: "c2" });
+    diffCommentStmts.deleteByThread("th1");
+    expect(diffCommentStmts.listByThread("th1")).toStrictEqual([]);
   });
 
   test("enforces foreign keys", () => {
-    expect(() =>
-      diffCommentStmts.insert.run({
-        $agentId: "ghost",
-        $content: "x",
-        $createdAt: 1,
-        $endLine: 1,
-        $filePath: "f",
-        $id: "c1",
-        $side: "additions",
-        $startLine: 1,
-      }),
-    ).toThrow(/FOREIGN KEY/i);
+    expect(() => seedTask("t1", "ghost")).toThrow(/FOREIGN KEY/i);
   });
 });
 

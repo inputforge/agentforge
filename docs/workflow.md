@@ -1,81 +1,98 @@
 # Workflow
 
-AgentForge is a four-column Kanban board. Each ticket moves left to right as an agent works on it.
+AgentForge is organised around **threads** (conversations with an agent) and **tasks**
+(checklist items inside a thread). The sidebar lists projects, and the threads of the
+selected project. The content pane shows one of three things:
 
-```
-BACKLOG → IN PROGRESS → REVIEW → DONE
-```
+- **Work overview** (**ALL PROJECTS**): threads that need you, threads running, and every
+  task on a board.
+- **Project overview** (a project): its checkout (path, remote, base branch, and pull and
+  terminal buttons), its threads, and their tasks on a board.
+- **Thread view** (a thread): the conversation, diff, shell and tasks. The back arrow
+  returns to the overview you came from.
 
-## Columns
+## Threads
 
-| Column          | Meaning                                                |
-| --------------- | ------------------------------------------------------ |
-| **Backlog**     | Ticket created, no agent running                       |
-| **In Progress** | Agent is actively working in an isolated worktree      |
-| **Review**      | Agent finished; changes are ready to inspect and merge |
-| **Done**        | Changes merged (or ticket closed); worktree cleaned up |
+### Starting a thread
 
-You can drag tickets between columns manually at any time.
+Click **NEW THREAD** at the top of an overview (or under a project in the sidebar). Choose the project, write the prompt, pick the agent and
+where it works:
 
-## Tickets
+| Where            | The agent works in…                                                                                                  |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------- |
+| **LOCAL**        | the project checkout itself                                                                                          |
+| **NEW WORKTREE** | `<repo>/.agentforge/worktrees/<threadId>` on branch `agent/<threadId>`, from a Git branch, tag, or commit you choose |
 
-### Creating a ticket
+The thread's title comes from the first line of the prompt.
 
-Click **+ TICKET** in the header and write a description. Be specific — the description is passed directly to the agent as its task prompt. The first line (up to 72 characters) becomes the ticket title. Check **Start now** to create and immediately move the ticket to **In Progress** in one step.
+### Plan mode
 
-### Moving a ticket
+**PLAN MODE** (Claude only) starts a read-only thread in the selected checkout. When the agent
+proposes its plan, the plan's units become `plan` tasks and the chat offers a build action for
+the current checkout. Local threads can also move to a new worktree when building. **EXIT PLAN MODE** lets the agent edit
+without building the plan as proposed.
 
-Drag it to a new column, or click the ticket to open the detail panel and move it from there.
+### Talking to the agent
 
-### Deleting a ticket
+The **CHAT** tab is the conversation. Messages sent while the agent is mid-turn are queued
+and delivered when the turn ends. **STOP** cancels the current turn and drops the queue.
 
-Moving a ticket to **DONE** stops any running agent and removes its git worktree. There is no explicit delete — done is the terminal state.
+### Moving to a worktree
 
-## Agents
+An idle local thread can **MOVE TO WORKTREE**. The start point defaults to `HEAD`, and you
+can choose whether to carry uncommitted changes. AgentForge forks the agent's session
+into the new checkout so the conversation continues.
 
-### Launching
+### Status
 
-Move a ticket to **In Progress** to open the agent launcher. Pick an agent type and AgentForge will:
+| Status      | Meaning                                        |
+| ----------- | ---------------------------------------------- |
+| **Idle**    | No turn running; waiting for you               |
+| **Running** | The agent is working on a turn                 |
+| **Error**   | The last turn failed; the chat shows the error |
 
-1. Create a git worktree at `<repo>/.agentforge/worktrees/<ticketId>` on a new branch `agent/<ticketId>`
-2. Spawn the agent CLI in that worktree with your ticket description as the initial prompt
-3. Stream the terminal output live to the panel
+A thread that finished or failed since you last opened it is marked unread. The sidebar
+and the Dock badge count threads waiting on you. **RESTART** restarts the agent process and
+keeps the conversation.
 
-### Agent statuses
+### Archiving
 
-| Status                 | Meaning                                                      |
-| ---------------------- | ------------------------------------------------------------ |
-| **Running**            | Agent is executing normally                                  |
-| **Waiting input**      | Agent is blocked waiting for you to type something           |
-| **Waiting permission** | Agent requested a tool permission (auto-approved for Claude) |
-| **Done**               | Agent exited cleanly                                         |
-| **Error**              | Agent exited with a non-zero code or failed to start         |
+The archive button in the thread's top bar stops the agent and hides the thread; its
+worktree and branch are kept. Restore it from the archive (sidebar footer), or delete it
+there for good, which also removes the worktree.
 
-### Interacting
+## Tasks
 
-Click the terminal area and type to send input to the agent. This is useful if the agent asks a clarifying question or gets stuck.
+Tasks come from four places, tagged on each card:
 
-### Killing an agent
+- **agent** — the agent called the `agentforge` MCP tools (`create_task`, `update_task`).
+- **plan** — the agent's native ACP plan, or a plan-mode proposal.
+- **user** — added by you in the **TASKS** tab or with the board's quick add.
+- **issue** — imported from GitHub or Linear in the **TASKS** tab.
 
-Click **KILL** in the panel header to terminate the agent process. The ticket stays in **In Progress** so you can re-launch a different agent or investigate the output.
+### The board
 
-### Relaunching an agent
+The board shows the tasks of every thread in the selected project (or all projects) in
+**TODO**, **IN PROGRESS** and **DONE**. Click a card to open its thread.
 
-If an agent exits with an error while the ticket is still **In Progress**, a **RELAUNCH** button appears in the panel header. This respawns the same agent type in the existing worktree without changing the branch or losing previous work. AgentForge also auto-relaunches automatically when you re-open the panel for an errored agent.
+Dragging a task to **IN PROGRESS** tells the thread's agent to work on it; if the agent is
+busy, the request is queued behind the current turn. Dragging to **DONE** or **TODO** only
+changes the status.
 
-## Review and merge
+## Review and ship
 
-When the agent finishes, the ticket automatically moves to **Review**. Open the ticket to see:
+The **DIFF** panel shows a worktree thread's branch against its base branch, or a local
+thread's uncommitted changes. Select lines to leave comments, then **SUBMIT REVIEW** to send
+them all to the agent. **COMMIT** asks the agent to commit its work.
 
-- **Terminal** (left) — full scrollable output from the agent session
-- **Diff** (right) — file-by-file diff of everything the agent changed relative to your base branch
+For worktree threads:
 
-Click a file in the diff list to read its changes. When you're satisfied, click **MERGE TO MAIN** to rebase the agent branch onto your base branch. On success the ticket moves to **Done** and the worktree is removed.
+- **REBASE** appears when the base branch has moved on. On conflicts, a live agent is asked
+  to resolve them; otherwise the rebase is aborted.
 
-### Merge conflicts
+Land changes through your usual Git or pull request workflow. Archive the thread when you are finished with it.
 
-If the rebase produces a conflict, AgentForge shows a notification. You can resolve the conflict manually in the worktree at the path shown in the agent panel, then re-attempt the merge.
+## Restarts
 
-## Server restarts
-
-If the backend restarts while an agent is running, AgentForge will attempt to resume the Claude session automatically (using its session ID). Other agent types will show an **Error** status — move the ticket back to **In Progress** to launch a new agent.
+Quitting AgentForge stops every agent. A turn that was running is marked interrupted; the
+conversation is kept and resumes when you next send a message.

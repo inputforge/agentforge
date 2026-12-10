@@ -1,0 +1,407 @@
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { expect, test, vi } from "vitest";
+
+import { closeDb, initDb, projectStmts, threadStmts } from "../db/index.ts";
+import { AcpConnection } from "./acpConnection.ts";
+import { discoverConfig } from "./agentConfig.ts";
+import { ThreadService } from "./ThreadService.ts";
+import { threadSessions } from "./ThreadSessionManager.ts";
+
+vi.mock("./GitWatcher.ts", () => ({
+  gitWatcher: { unwatchThread: () => undefined, watchThread: () => undefined },
+}));
+
+test("honors worktree checkout choices for plans and coordinators and restores only usable checkouts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agentforge-thread-worktree-"));
+  const service = new ThreadService(() => undefined);
+  const send = vi.spyOn(threadSessions, "send").mockResolvedValue("started");
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+
+  try {
+    git("init", "-q", "-b", "main");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--no-gpg-sign",
+      "--allow-empty",
+      "-qm",
+      "Initial",
+    );
+    const commit = git("rev-parse", "HEAD");
+    git("update-ref", "refs/remotes/origin/main", commit);
+    initDb(dir);
+    projectStmts.insert.run({
+      baseBranch: "main",
+      createdAt: 1,
+      id: "project",
+      localPath: dir,
+      name: "Example",
+      repoUrl: "",
+    });
+
+    const base = { agentType: "claude-code", projectId: "project" } as const;
+    const plan = await service.create({
+      ...base,
+      mode: "worktree",
+      planMode: true,
+      prompt: "",
+      baseBranch: "origin/main",
+    });
+    expect(plan).toMatchObject({
+      mode: "worktree",
+      planMode: true,
+      baseBranch: "refs/remotes/origin/main",
+    });
+    const coordinator = await service.create({
+      ...base,
+      mode: "worktree",
+      planMode: false,
+      coordinator: true,
+      prompt: "Coordinate",
+      baseBranch: commit,
+    });
+    expect(coordinator).toMatchObject({
+      mode: "worktree",
+      baseBranch: commit,
+      initiative: { goal: "Coordinate" },
+    });
+
+    const local = await service.create({ ...base, mode: "local", planMode: false, prompt: "" });
+    await expect(
+      service.create({
+        ...base,
+        mode: "local",
+        planMode: false,
+        coordinator: true,
+        prompt: "Another goal",
+      }),
+    ).rejects.toThrow("already has an active coordinator");
+    expect(() => service.startInitiative(local.id, "Another goal")).toThrow(
+      "already has an active coordinator",
+    );
+    await writeFile(join(dir, "untracked.txt"), "uncopied");
+    const moved = await service.moveToWorktree(local.id, {
+      startPoint: commit,
+      carryChanges: false,
+    });
+    expect(moved).toMatchObject({ baseBranch: commit, mode: "worktree" });
+    await expect(readFile(join(moved.cwd, "untracked.txt"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+
+    await service.archive(plan.id);
+    git("worktree", "remove", plan.cwd);
+    await mkdir(plan.cwd);
+    await expect(service.unarchive(plan.id)).rejects.toThrow("different checkout");
+    expect(threadStmts.get(plan.id)?.archivedAt).not.toBeNull();
+    await rm(plan.cwd, { recursive: true });
+    await expect(service.unarchive(plan.id)).resolves.toMatchObject({ archivedAt: null });
+    await service.archive(coordinator.id);
+    expect(service.startInitiative(local.id, "Another goal").initiative?.goal).toBe("Another goal");
+    await expect(service.unarchive(coordinator.id)).rejects.toThrow(
+      "already has an active coordinator",
+    );
+    expect(threadStmts.get(coordinator.id)?.archivedAt).not.toBeNull();
+  } finally {
+    send.mockRestore();
+    closeDb();
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+const fakeAgent = `
+const { createInterface } = require("node:readline");
+const { appendFileSync, existsSync } = require("node:fs");
+const current = { model: "small", effort: "low", mode: "auto" };
+// Like Claude: only the large model reasons at "high".
+const efforts = () => current.model === "large" ? ["low", "high"] : ["low"];
+const config = () => [
+  { category: "mode", id: "mode", name: "Mode", type: "select", currentValue: current.mode,
+    options: [{ name: "Auto", value: "auto" }, { name: "Plan", value: "plan" }] },
+  { category: "thought_level", id: "effort", name: "Effort", type: "select",
+    currentValue: current.effort, options: efforts().map(value => ({ name: value, value })) },
+  { category: "model", id: "model", name: "Model", type: "select", currentValue: current.model,
+    options: [{ name: "Small", value: "small" }, { name: "Large", value: "large" }] },
+  { id: "persona", name: "Persona", type: "select", currentValue: "x",
+    options: [{ name: "X", value: "x" }] },
+];
+async function handle({ id, method, params }) {
+  switch (method) {
+    case "initialize":
+      return { protocolVersion: 1, agentCapabilities: {
+        sessionCapabilities: { options: {} }, promptCapabilities: { image: true },
+      }, _meta: { steering: { supported: true } } };
+    case "session/new":
+      console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: "fake", update: { sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "Compact context" }] },
+      } }));
+      return { sessionId: "fake", configOptions: config() };
+    case "session/options":
+      return { sessionId: "fake", configOptions: config() };
+    case "session/set_config_option":
+      current[params.configId] = params.value;
+      if (!efforts().includes(current.effort)) current.effort = "low";
+      return { configOptions: config() };
+    case "session/prompt":
+      appendFileSync("prompts.jsonl", JSON.stringify({ ...current, prompt: params.prompt }) + "\\n");
+      while (!existsSync("release")) await new Promise(resolve => setTimeout(resolve, 5));
+      return { stopReason: "end_turn" };
+    case "_session/steering":
+      return { outcome: params.prompt[0].text.includes("threadId: sender-test)]\\n\\nAccepted update") ? "injected" : "promptRequired" };
+    default:
+      throw Error(method);
+  }
+}
+createInterface({ input: process.stdin }).on("line", async line => {
+  const request = JSON.parse(line);
+  const result = await handle(request);
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+});
+`;
+
+test("applies the chosen settings before each prompt and keeps attachments with queued turns", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agentforge-composer-"));
+  const script = join(dir, "fake-agent.cjs");
+  const textFile = join(dir, "notes #1.txt");
+  const image = join(dir, "reference.png");
+  const command = `"${process.execPath}" "${script}"`;
+  const service = new ThreadService(() => undefined);
+  let threadId: string | undefined;
+  try {
+    await Promise.all([
+      writeFile(script, fakeAgent),
+      writeFile(textFile, "notes"),
+      writeFile(image, Buffer.from([137, 80, 78, 71])),
+    ]);
+    // Model first, plan left out of the mode, the uncategorised persona dropped.
+    expect(await discoverConfig(dir, "custom", command)).toEqual([
+      {
+        category: "model",
+        choices: [
+          { id: "small", name: "Small" },
+          { id: "large", name: "Large" },
+        ],
+        current: "small",
+        id: "model",
+        name: "Model",
+      },
+      {
+        category: "thought_level",
+        choices: [{ id: "low", name: "low" }],
+        current: "low",
+        id: "effort",
+        name: "Effort",
+      },
+      {
+        category: "mode",
+        choices: [{ id: "auto", name: "Auto" }],
+        current: "auto",
+        id: "mode",
+        name: "Mode",
+      },
+    ]);
+
+    initDb(dir);
+    projectStmts.insert.run({
+      id: "project",
+      name: "Example",
+      localPath: dir,
+      baseBranch: "main",
+      repoUrl: "",
+      createdAt: 0,
+    });
+    const thread = await service.create({
+      agentType: "custom",
+      customCommand: command,
+      projectId: "project",
+      mode: "local",
+      planMode: false,
+      prompt: '[Message from AgentForge thread "Fake sender" (threadId: fake)]\n\nUser text',
+      config: { effort: "high", model: "large" },
+      attachments: [{ name: "notes #1.txt", path: textFile }],
+    });
+    threadId = thread.id;
+    await expect.poll(() => threadSessions.getChat(thread.id).status).toBe("running");
+    const sender = { id: "sender-test", title: "Researcher" };
+    await expect(
+      service.sendCrossThreadMessage(thread.id, sender, "Accepted update"),
+    ).resolves.toBe("steered");
+    await expect(
+      service.sendCrossThreadMessage(thread.id, sender, "Declined update"),
+    ).rejects.toThrow("could not accept steering");
+    expect(threadSessions.getChat(thread.id).queued).toEqual([]);
+    await service.send(thread.id, "", "queued-client", {
+      config: { model: "small" },
+      attachments: [{ name: "reference.png", path: image }],
+    });
+    expect(threadSessions.getChat(thread.id).queued).toEqual([
+      { text: "reference.png", origin: { kind: "user" } },
+    ]);
+    service.startInitiative(thread.id, "Choose an output format");
+    const decision = service.setInitiativeDecision(thread.id, {
+      question: "Which format?",
+      options: [{ label: "JSON" }, { label: "CSV" }],
+    }).initiative!.decision!;
+    const response = { decisionId: decision.id, kind: "custom", question: decision.question };
+    await service.answerDecision(thread.id, decision.id, { text: "  Plain text  " });
+    expect(threadSessions.getChat(thread.id).queuedDecisionIds).toEqual([decision.id]);
+    expect(threadStmts.get(thread.id)?.initiative?.decision?.id).toBe(decision.id);
+    await expect(service.answerDecision(thread.id, decision.id, { optionId: "1" })).rejects.toThrow(
+      "already queued",
+    );
+    await writeFile(join(dir, "release"), "");
+    await threadSessions.whenIdle(thread.id);
+    expect(threadStmts.get(thread.id)?.initiative?.decision).toBeNull();
+    expect(threadSessions.getChat(thread.id).queuedDecisionIds).toBeUndefined();
+
+    const prompts = (await readFile(join(dir, "prompts.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(prompts).toMatchObject([
+      {
+        effort: "high",
+        model: "large",
+        prompt: [
+          {
+            type: "text",
+            text: '[Message from AgentForge thread "Fake sender" (threadId: fake)]\n\nUser text',
+          },
+          { type: "resource_link", name: "notes #1.txt", uri: pathToFileURL(textFile).href },
+        ],
+      },
+      {
+        effort: "low",
+        model: "small",
+        prompt: [
+          { type: "text", text: "Please review the attached files." },
+          { type: "image", mimeType: "image/png", data: "iVBORw==" },
+        ],
+      },
+      {
+        prompt: [
+          {
+            type: "text",
+            text: expect.stringContaining("\n\nPlain text"),
+          },
+        ],
+      },
+    ]);
+    expect(JSON.parse(prompts[2].prompt[0].text.split("\n")[1])).toEqual(response);
+    expect(threadSessions.getChat(thread.id)).toMatchObject({
+      // The small model has no "high", so that preference is dropped, not kept for later.
+      preferredConfig: { model: "small" },
+      queued: [],
+      userMessages: [
+        {
+          attachments: ["notes #1.txt"],
+          userText: '[Message from AgentForge thread "Fake sender" (threadId: fake)]\n\nUser text',
+          origin: { kind: "user" },
+        },
+        { userText: "Accepted update", origin: { kind: "agent", action: "message", sender } },
+        { attachments: ["reference.png"], clientId: "queued-client", userText: "" },
+        { decisionResponse: response, userText: "Plain text" },
+      ],
+    });
+  } finally {
+    if (threadId) {
+      await threadSessions.discard(threadId);
+    }
+    closeDb();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("compacts before the cache cutoff and drains queued prompts when compaction fails", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agentforge-compaction-"));
+  const script = join(dir, "fake-agent.cjs");
+  const service = new ThreadService(() => undefined);
+  let rejectCompaction!: (error: Error) => void;
+  let finishFollowup!: () => void;
+  const compaction = new Promise<never>((_resolve, reject) => {
+    rejectCompaction = reject;
+  });
+  const followup = new Promise<{ stopReason: "end_turn" }>((resolve) => {
+    finishFollowup = () => resolve({ stopReason: "end_turn" });
+  });
+  const prompt = vi.spyOn(AcpConnection.prototype, "prompt");
+  const steer = vi.spyOn(AcpConnection.prototype, "steer");
+  let threadId: string | undefined;
+  try {
+    vi.stubEnv("AGENTFORGE_IDLE_COMPACT_MINUTES", "4");
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    prompt.mockResolvedValueOnce({ stopReason: "end_turn" });
+    prompt.mockReturnValueOnce(compaction);
+    prompt.mockReturnValueOnce(followup);
+    await writeFile(script, fakeAgent);
+    initDb(dir);
+    projectStmts.insert.run({
+      id: "project",
+      name: "Example",
+      localPath: dir,
+      baseBranch: "main",
+      repoUrl: "",
+      createdAt: 0,
+    });
+    const thread = await service.create({
+      agentType: "custom",
+      customCommand: `"${process.execPath}" "${script}"`,
+      projectId: "project",
+      mode: "local",
+      planMode: false,
+      prompt: "",
+    });
+    threadId = thread.id;
+    await service.send(thread.id, "First", "first");
+    await threadSessions.whenIdle(thread.id);
+    await vi.advanceTimersByTimeAsync(239_999);
+    expect(prompt).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(prompt).toHaveBeenNthCalledWith(2, {
+      sessionId: "fake",
+      prompt: [{ type: "text", text: "/compact" }],
+    });
+    expect(threadStmts.get(thread.id)?.status).toBe("idle");
+    expect(
+      threadSessions.getChat(thread.id).userMessages.map((message) => message.userText),
+    ).toEqual(["First"]);
+
+    await service.send(thread.id, "Follow up", "followup", { delivery: "steer" });
+    expect(steer).not.toHaveBeenCalled();
+    expect(threadSessions.getChat(thread.id).queued).toEqual([
+      { text: "Follow up", origin: { kind: "user" } },
+    ]);
+    rejectCompaction(new Error("Compaction unavailable"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prompt).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(270_000);
+    finishFollowup();
+    await threadSessions.whenIdle(thread.id);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(prompt).toHaveBeenCalledTimes(3);
+    expect(threadSessions.getChat(thread.id)).toMatchObject({
+      lastError: null,
+      status: "completed",
+    });
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    if (threadId) {
+      await threadSessions.discard(threadId);
+    }
+    closeDb();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

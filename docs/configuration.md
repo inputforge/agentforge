@@ -1,64 +1,56 @@
 # Configuration
 
-## Repository setup
+## Projects
 
-AgentForge needs to know which git repository agents should work in.
+AgentForge manages any number of git repositories ("projects"). Add one with **+** in the
+**PROJECTS** sidebar; picking any folder inside a repo adds the repo root. Each project
+keeps its own base branch, and its worktree threads live under
+`<repo>/.agentforge/worktrees/`.
 
-### Pick a repository
+Select a project to scope the board and archive to it, or **ALL PROJECTS** to see
+every task together (each card is tagged with its project). Removing a project stops its
+agents, removes its worktrees and forgets its threads and tasks; the repository itself is
+not touched.
 
-On first run AgentForge opens a folder picker. Your choice is remembered in
-`repos.json` under Electron's `userData` directory, so subsequent launches reopen it.
-The header displays the repo URL (with an icon for GitHub/GitLab/Bitbucket) and the
-current branch, refreshed every 5 seconds.
-
-One repository is open at a time: the schema is inherently per-repo (`remote_config` is
-pinned to a single row, and worktrees live under that repo).
-
-### Point to a specific repository
-
-Set `REPO_PATH` to override the remembered choice:
-
-```bash
-REPO_PATH=/path/to/myproject npm run dev
-```
-
-Note that a repository is now required — AgentForge no longer falls back to the
-current working directory, because a packaged app launched from Finder has a working
-directory of `/`.
+Open **Settings** from the sidebar. **App settings** shows the Claude Code and Codex
+executable paths and manages shared GitHub and Linear credentials and issue import
+defaults. In **Project settings**, pick a repository to change its display name, default
+base branch, or issue import overrides. Use **Use inherited values** to reset an override.
 
 ## Environment variables
 
-| Variable         | Default           | Description                                                         |
-| ---------------- | ----------------- | ------------------------------------------------------------------- |
-| `REPO_PATH`      | registry / picker | Git repository AgentForge manages. Overrides the remembered choice. |
-| `AGENTFORGE_DEV` | unset             | Load the renderer from the Vite dev server instead of `app://`      |
-| `CODEX_ACP_PATH` | PATH lookup       | Path to the `codex-acp` binary                                      |
-| `LOG_LEVEL`      | `info`            | Backend log level                                                   |
-| `LOG_FORMAT`     | pretty            | Set to `json` for structured logs                                   |
-
-```bash
-# Example: target a specific repo
-REPO_PATH=/home/user/myproject npm run dev
-```
+| Variable                          | Default     | Description                                                                                                                     |
+| --------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `AGENTFORGE_DEV`                  | unset       | Load the renderer from the Vite dev server instead of `app://`                                                                  |
+| `CLAUDE_CODE_EXECUTABLE`          | PATH lookup | Path to the `claude` binary                                                                                                     |
+| `CODEX_ACP_PATH`                  | PATH lookup | Path to the `codex-acp` binary                                                                                                  |
+| `AGENTFORGE_IDLE_COMPACT_MINUTES` | `4`         | Minutes from prompt dispatch to target background compaction. Accepts `0` through `4`, including fractions. Set `0` to disable. |
+| `LOG_LEVEL`                       | `info`      | Backend log level                                                                                                               |
+| `LOG_FORMAT`                      | pretty      | Set to `json` for structured logs                                                                                               |
 
 ## Data storage
 
-AgentForge stores all state (tickets, agents, remote config, diff comments, integration
-config) in a SQLite database at `.agentforge/data/agentforge.db` inside the repository it
-manages. The file is created on first run; back it up before changing schema if you want
-to preserve ticket history.
+AgentForge stores all state (projects, threads and their conversations, tasks, diff
+comments, integration config) in one SQLite database, `agentforge.db`, under Electron's
+`userData` directory (`~/Library/Application Support/AgentForge` on macOS). The file is
+created on first run.
 
 On startup the backend creates the SQLite file if needed and runs migrations defined in
 `src/backend/db/migrations/`. Migrations are idempotent TypeScript functions tracked in a
 `_migrations` table and applied in a transaction, so a failed or re-run migration is safe.
 
-## Agent lifecycle events
+## Agents and tasks
 
-Agents communicate over **ACP** (Agent Client Protocol). Claude Code runs in-process;
-`codex` and custom CLIs run as child processes over ndJSON stdio. Lifecycle events
-(turn completion, tool calls, permission requests) arrive on that protocol directly —
-there is nothing to configure.
+Agents speak **ACP** (Agent Client Protocol) over ndJSON stdio: Claude Code through the
+bundled `claude-agent-acp` adapter, Codex through `codex-acp`, custom agents through the
+command you give. AgentForge serves an `agentforge` MCP server to every agent over the same
+connection (MCP-over-ACP) with task tools scoped to the thread and tools to list, read,
+start, message, wait on and interrupt other threads. An agent that also sends ACP `plan` updates gets those mirrored as tasks. There is
+nothing to configure.
 
-Older versions registered HTTP hooks by writing `.claude/settings.local.json` into each
-worktree. That mechanism is gone. If a worktree created by an old version still contains
-such a file, its hooks will fail harmlessly; you can delete it.
+While AgentForge is open, a live thread whose adapter advertises `/compact` can run that
+command once after a successful turn. The timer targets four minutes from prompt dispatch
+to allow for a five-minute provider cache. AgentForge waits for the turn to finish and
+skips the attempt if more than four and a half minutes have elapsed, including after
+system sleep. Actual cache reuse depends on the provider. Prompts that arrive during
+compaction run afterward. Dormant and archived threads stay closed.

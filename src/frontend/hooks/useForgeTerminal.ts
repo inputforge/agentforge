@@ -4,6 +4,8 @@ import type { RefObject } from "react";
 
 import { BRIDGE_KEY } from "../../common/ipc";
 import { TERMINAL_OPTIONS } from "../lib/terminalConfig";
+import { useStore } from "../store";
+import { terminalThemeFor } from "../theme";
 import { useXTerm } from "./useXTerm";
 
 /** Attaches an xterm instance to the PTY session `sessionId` over the IPC bridge. */
@@ -11,7 +13,10 @@ export function useForgeTerminal(sessionId: string | null): {
   containerRef: RefObject<HTMLDivElement>;
 } {
   const fitAddon = useMemo(() => new FitAddon(), []);
-  const { ref, instance } = useXTerm(TERMINAL_OPTIONS);
+  const theme = useStore((s) => s.theme);
+  const scheme = useStore((s) => s.scheme);
+  const terminalTheme = useMemo(() => terminalThemeFor(theme, scheme), [theme, scheme]);
+  const { ref, instance } = useXTerm(TERMINAL_OPTIONS, terminalTheme);
 
   // Load FitAddon once when terminal is ready
   useEffect(() => {

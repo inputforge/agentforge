@@ -1,368 +1,625 @@
 import { create } from "zustand";
 
 import { api } from "../lib/api";
+import {
+  applyTheme,
+  loadAppearancePreference,
+  resolveScheme,
+  saveAppearancePreference,
+} from "../theme";
+import type { Appearance, Scheme, ThemeId } from "../theme";
 import type {
-  Agent,
-  AcpAgentState,
   AppNotification,
-  DependencyEdge,
   DiffResult,
+  DocContent,
+  ProjectDocSummary,
   GitBranchInfo,
-  PlanningSessionState,
-  RemoteConfig,
-  Ticket,
-  TicketStatus,
+  Project,
+  Task,
+  TaskStatus,
+  Thread,
+  ThreadChatState,
 } from "../types";
+import {
+  closePanel,
+  loadThreadLayout,
+  movePanel,
+  resizeDock,
+  toggleMetadata,
+  saveThreadLayout,
+  showPanel,
+  togglePanel,
+} from "./threadLayout";
+import type { Dock, ThreadLayout, ThreadPanel } from "./threadLayout";
 
-// Registered by NavigateFnRegistrar in App.tsx so the store can trigger navigation.
-let navigateFn: ((path: string) => void) | null = null;
-export function registerNavigate(fn: (path: string) => void) {
-  navigateFn = fn;
+const SELECTED_PROJECT_KEY = "agentforge.selectedProjectId";
+
+export interface DocDraft extends DocContent {
+  projectId: string;
+  revision: number;
+}
+
+/** Last-selected project, per viewer. Storage can be unavailable; that just means "All". */
+function loadSelectedProjectId(): string | null {
+  try {
+    return localStorage.getItem(SELECTED_PROJECT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveSelectedProjectId(id: string | null): void {
+  try {
+    if (id === null) {
+      localStorage.removeItem(SELECTED_PROJECT_KEY);
+    } else {
+      localStorage.setItem(SELECTED_PROJECT_KEY, id);
+    }
+  } catch {
+    // Remembering the selection is a convenience; losing it is harmless.
+  }
+}
+
+/** Initial values for the new-thread page. */
+export interface NewThreadPreset {
+  projectId?: string;
+  prompt?: string;
+  planMode?: boolean;
+}
+
+function groupTasks(tasks: Task[]): Record<string, Task[]> {
+  const byThread: Record<string, Task[]> = {};
+  for (const task of tasks) {
+    (byThread[task.threadId] ??= []).push(task);
+  }
+  return byThread;
 }
 
 interface AppState {
-  // Data
-  tickets: Ticket[];
-  agents: Record<string, Agent>;
-  /** Every ticket_dependencies edge on the board. Fetched alongside tickets/agents so
-   * TicketCard can compute "is this ticket blocked" (common/blocked.ts) without a
-   * per-card round-trip. */
-  dependencyEdges: DependencyEdge[];
+  projects: Project[];
+  /** Whether `projects` has been loaded once — distinguishes "none yet" from "none at all". */
+  projectsLoaded: boolean;
+  /** Whether the first load of `threads` has finished, successfully or not. */
+  threadsLoaded: boolean;
+  /** The sidebar selection. `null` is Home. */
+  selectedProjectId: string | null;
+  branchesByProject: Record<string, GitBranchInfo[]>;
+  docDrafts: Partial<Record<string, DocDraft>>;
+  /** Each project's documents, newest first; absent until first listed. */
+  docsByProject: Record<string, ProjectDocSummary[]>;
+  /** The document filling the content pane, in the selected project. */
+  activeDocId: string | null;
+
+  threads: Thread[];
+  archivedThreads: Thread[];
+  initiativeActivityVersions: Record<string, number>;
+  /** Tasks per thread, in board order. */
+  tasksByThread: Record<string, Task[]>;
+  chats: Record<string, ThreadChatState>;
+  diffs: Record<string, DiffResult>;
   notifications: AppNotification[];
-  remoteConfig: RemoteConfig | null;
-  currentBranch: string | null;
-  agentDiffs: Record<string, DiffResult>;
-  branches: GitBranchInfo[];
-  acpStates: Record<string, AcpAgentState>;
-  /** One planning session at a time, unlike agents which are per-ticket and concurrent. */
-  planningState: PlanningSessionState | null;
 
-  // UI — single concept: "active ticket" opens both terminal + diff
-  activeTicketId: string | null;
-  isCreateModalOpen: boolean;
-  isFetchingTickets: boolean;
-  /** Board (columns by status) vs list (Linear-style rows grouped by status). Not
-   * persisted — a fresh launch always starts on the board, same as every other UI flag
-   * here (isShellOpen, isArchiveOpen, etc). */
-  viewMode: "board" | "list";
-
-  // Derived helpers (computed from activeTicketId)
-  getActiveTicket: () => Ticket | null;
-  getActiveAgent: () => Agent | null;
-
-  // Ticket actions
-  fetchTickets: () => Promise<void>;
-  fetchDependencyEdges: () => Promise<void>;
-  addTicket: (ticket: Ticket) => void;
-  updateTicket: (id: string, updates: Partial<Ticket>) => void;
-  removeTicket: (id: string) => void;
-  moveTicket: (ticketId: string, newStatus: TicketStatus) => Promise<void>;
-  discardTicket: (ticketId: string) => Promise<void>;
-  archiveTicket: (ticketId: string) => Promise<void>;
-  unarchiveTicket: (ticketId: string) => Promise<void>;
-
-  // Archive state
-  archivedTickets: Ticket[];
+  /** The thread filling the content pane; null shows the selection's overview. */
+  activeThreadId: string | null;
+  /** Coordinator selected in each project's overview. */
+  dashboardCoordinators: Record<string, { threadId: string; assignmentId?: string }>;
+  /** Which side panels the thread view shows, and in which split. Shared by all threads. */
+  threadLayout: ThreadLayout;
+  newThreadPreset: NewThreadPreset | null;
+  isSettingsOpen: boolean;
   isArchiveOpen: boolean;
-  isFetchingArchived: boolean;
-  fetchArchivedTickets: () => Promise<void>;
+  /** The project whose repo the shell overlay runs in; null when closed. */
+  shellProjectId: string | null;
+  theme: ThemeId;
+  appearance: Appearance;
+  /** `appearance` resolved against the OS: what is on screen. */
+  scheme: Scheme;
+
+  fetchAll: () => Promise<void>;
+  fetchProjects: () => Promise<void>;
+  setProjects: (projects: Project[]) => void;
+  selectProject: (id: string | null) => void;
+  /** Folder picker → register the repo → select it. No-op if the picker is cancelled. */
+  addProject: () => Promise<void>;
+  removeProject: (id: string) => Promise<void>;
+  fetchBranches: (projectId: string) => Promise<void>;
+  setDocDraft: (id: string, draft: DocDraft | null) => void;
+  fetchDocs: (projectId: string) => Promise<void>;
+  /** Keeps the newest revision of a document another view or an agent saved. */
+  upsertDoc: (doc: ProjectDocSummary) => void;
+  openDoc: (projectId: string, docId: string) => void;
+  /** Creates an untitled document in `projectId` and opens it for editing. */
+  createDoc: (projectId: string) => Promise<void>;
+
+  setThreads: (threads: Thread[], archivedThreads: Thread[]) => void;
+  upsertThread: (thread: Thread) => void;
+  refreshInitiativeActivity: (coordinatorId: string) => void;
+  setThreadTasks: (threadId: string, tasks: Task[]) => void;
+  setChat: (threadId: string, state: ThreadChatState) => void;
+  setDiff: (threadId: string, diff: DiffResult) => void;
+
+  /** Open a thread, bringing `panel` forward in its split when given. */
+  openThread: (threadId: string, panel?: ThreadPanel) => void;
+  closeThread: () => void;
+  /** Show a project's overview with an initiative (and one of its assignments) in focus. */
+  openInitiative: (projectId: string, coordinatorId: string, assignmentId?: string) => void;
+  selectDashboardCoordinator: (projectId: string, threadId: string, assignmentId?: string) => void;
+  togglePanel: (panel: ThreadPanel) => void;
+  showPanel: (panel: ThreadPanel) => void;
+  closePanel: (panel: ThreadPanel) => void;
+  movePanel: (panel: ThreadPanel, to: Dock) => void;
+  resizeDock: (dock: Dock, size: number) => void;
+  toggleMetadata: () => void;
+  openNewThread: (preset?: NewThreadPreset) => void;
+  closeNewThread: () => void;
+  openSettings: () => void;
+  closeSettings: () => void;
+  archiveThread: (threadId: string) => Promise<void>;
+  unarchiveThread: (threadId: string) => Promise<void>;
+  deleteThread: (threadId: string) => Promise<void>;
   openArchive: () => void;
   closeArchive: () => void;
-
-  // Shell state. Lifted to the store (not local KanbanPage state, unlike Integrations)
-  // because ShellTerminal holds a live PTY that is killed on unmount — if it only
-  // rendered inside KanbanPage, navigating to /agent/:id or /plan (e.g. via an OS
-  // notification click) would silently kill an open shell out from under the user.
-  isShellOpen: boolean;
-  openShell: () => void;
+  openShell: (projectId: string) => void;
   closeShell: () => void;
 
-  // Agent actions
-  setAgent: (agent: Agent) => void;
-  updateAgent: (id: string, updates: Partial<Agent>) => void;
+  /** Optimistic board move. Moving into progress drives the thread's agent (backend). */
+  moveTask: (taskId: string, status: TaskStatus) => Promise<void>;
 
-  // Notification actions
   addNotification: (n: Omit<AppNotification, "id" | "timestamp">) => void;
   dismissNotification: (id: string) => void;
 
-  // Git state actions
-  setCurrentBranch: (branch: string | null) => void;
-  setAgentDiff: (agentId: string, diff: DiffResult) => void;
-  setAcpState: (agentId: string, state: AcpAgentState) => void;
-  setPlanningState: (state: PlanningSessionState) => void;
-
-  // Branch actions
-  fetchBranches: () => Promise<void>;
-
-  // UI actions
-  openTicket: (ticketId: string) => void;
-  closeTicket: () => void;
-  openCreateModal: () => void;
-  closeCreateModal: () => void;
-  setRemoteConfig: (config: RemoteConfig | null) => void;
-  setViewMode: (mode: "board" | "list") => void;
+  setTheme: (theme: ThemeId) => void;
+  setAppearance: (appearance: Appearance) => void;
+  /** Re-resolves `system` after the OS switched between light and dark. */
+  syncSystemScheme: () => void;
 }
 
 let notifCounter = 0;
-let branchFetchId = 0;
-
-export const useStore = create<AppState>((set, get) => ({
-  acpStates: {},
-  planningState: null,
-  activeTicketId: null,
-  archivedTickets: [],
-  isArchiveOpen: false,
-  isFetchingArchived: false,
-  isShellOpen: false,
-  viewMode: "board",
-  setViewMode: (mode) => set({ viewMode: mode }),
-  addNotification: (n) => {
-    const id = `notif-${(notifCounter += 1)}`;
-    const notif: AppNotification = { ...n, id, timestamp: Date.now() };
-    set((s) => ({ notifications: [notif, ...s.notifications].slice(0, 20) }));
-    if (n.type === "info" || n.type === "agent-done") {
-      setTimeout(() => get().dismissNotification(id), 5000);
+function mergeDocs(
+  current: ProjectDocSummary[],
+  incoming: ProjectDocSummary[],
+): ProjectDocSummary[] {
+  const byId = new Map(current.map((doc) => [doc.id, doc]));
+  for (const doc of incoming) {
+    const existing = byId.get(doc.id);
+    if (!existing || doc.revision > existing.revision) {
+      byId.set(doc.id, doc);
     }
-  },
-  addTicket: (ticket) => set((s) => ({ tickets: [...s.tickets, ticket] })),
-  agentDiffs: {},
-  agents: {},
-  branches: [],
-  dependencyEdges: [],
-  closeCreateModal: () => set({ isCreateModalOpen: false }),
-  closeTicket: () => {
-    set({ activeTicketId: null });
-    navigateFn?.("/");
-  },
-  currentBranch: null,
-  discardTicket: async (ticketId) => {
-    const { tickets, agents, activeTicketId, closeTicket } = get();
-    const ticket = tickets.find((t) => t.id === ticketId);
-    if (!ticket) {
-      return;
-    }
+  }
+  return [...byId.values()].toSorted(
+    (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
+  );
+}
 
-    // Close panel if this ticket is open
-    if (activeTicketId === ticketId) {
-      closeTicket();
-    }
+/** Per-project request ids, so a slow branch listing never overwrites a newer one. */
+const branchFetchIds: Record<string, number> = {};
 
-    // Kill the agent if one is running
-    if (ticket.agentId && agents[ticket.agentId]) {
-      await api.agents.kill(ticket.agentId).catch(() => {
-        /* empty */
-      });
-    }
+const initialAppearance = loadAppearancePreference();
 
-    // Optimistic removal
-    set((s) => ({ tickets: s.tickets.filter((t) => t.id !== ticketId) }));
+export const useStore = create<AppState>((set, get) => {
+  const fail = (prefix: string) => (error: unknown) =>
+    get().addNotification({ message: `${prefix}: ${(error as Error).message}`, type: "error" });
 
-    try {
-      await api.tickets.delete(ticketId);
-    } catch (error) {
-      // Rollback
-      set((s) => ({ tickets: [...s.tickets, ticket] }));
-      get().addNotification({
-        type: "error",
-        message: `Delete failed: ${(error as Error).message}`,
-      });
-    }
-  },
-  archiveTicket: async (ticketId) => {
-    const { tickets, activeTicketId, closeTicket } = get();
-    const ticket = tickets.find((t) => t.id === ticketId);
-    if (!ticket) return;
+  const updateAppearance = (theme: ThemeId, appearance: Appearance) => {
+    const scheme = resolveScheme(appearance);
+    applyTheme(theme, scheme);
+    saveAppearancePreference({ appearance, theme });
+    set({ appearance, scheme, theme });
+  };
 
-    if (activeTicketId === ticketId) closeTicket();
+  return {
+    activeDocId: null,
+    activeThreadId: null,
+    appearance: initialAppearance.appearance,
+    archivedThreads: [],
+    initiativeActivityVersions: {},
+    branchesByProject: {},
+    chats: {},
+    dashboardCoordinators: {},
+    diffs: {},
+    docDrafts: {},
+    docsByProject: {},
+    threadLayout: loadThreadLayout(),
+    isArchiveOpen: false,
+    isSettingsOpen: false,
+    newThreadPreset: null,
+    notifications: [],
+    projects: [],
+    projectsLoaded: false,
+    scheme: resolveScheme(initialAppearance.appearance),
+    selectedProjectId: loadSelectedProjectId(),
+    shellProjectId: null,
+    tasksByThread: {},
+    theme: initialAppearance.theme,
+    threads: [],
+    threadsLoaded: false,
 
-    // Optimistic removal from kanban
-    set((s) => ({ tickets: s.tickets.filter((t) => t.id !== ticketId) }));
-
-    try {
-      const archived = await api.tickets.archive(ticketId);
-      set((s) => ({ archivedTickets: [archived, ...s.archivedTickets] }));
-    } catch (error) {
-      set((s) => ({ tickets: [...s.tickets, ticket] }));
-      get().addNotification({
-        type: "error",
-        message: `Archive failed: ${(error as Error).message}`,
-      });
-    }
-  },
-  closeArchive: () => set({ isArchiveOpen: false }),
-  closeShell: () => set({ isShellOpen: false }),
-  dismissNotification: (id) =>
-    set((s) => ({ notifications: s.notifications.filter((n) => n.id !== id) })),
-  fetchArchivedTickets: async () => {
-    set({ isFetchingArchived: true });
-    try {
-      const archivedTickets = await api.tickets.listArchived();
-      set({ archivedTickets });
-    } catch (error) {
-      get().addNotification({
-        type: "error",
-        message: `Failed to load archive: ${(error as Error).message}`,
-      });
-    } finally {
-      set({ isFetchingArchived: false });
-    }
-  },
-  openArchive: () => {
-    set({ isArchiveOpen: true });
-    get().fetchArchivedTickets();
-  },
-  openShell: () => set({ isShellOpen: true }),
-  unarchiveTicket: async (ticketId) => {
-    const { archivedTickets } = get();
-    const ticket = archivedTickets.find((t) => t.id === ticketId);
-    if (!ticket) return;
-
-    // Optimistic removal from archive list
-    set((s) => ({ archivedTickets: s.archivedTickets.filter((t) => t.id !== ticketId) }));
-
-    try {
-      const restored = await api.tickets.unarchive(ticketId);
-      set((s) => ({ tickets: [restored, ...s.tickets] }));
-    } catch (error) {
-      set((s) => ({ archivedTickets: [ticket, ...s.archivedTickets] }));
-      get().addNotification({
-        type: "error",
-        message: `Restore failed: ${(error as Error).message}`,
-      });
-    }
-  },
-  fetchBranches: async () => {
-    const id = (branchFetchId += 1);
-    try {
-      const { branches } = await api.remote.listBranches();
-      if (id === branchFetchId) {
-        set({ branches });
+    fetchAll: async () => {
+      await get().fetchProjects();
+      try {
+        const [threads, archivedThreads, tasks] = await Promise.all([
+          api.threads.list(),
+          api.threads.listArchived(),
+          api.tasks.list(),
+        ]);
+        set({ archivedThreads, tasksByThread: groupTasks(tasks), threads });
+      } catch (error) {
+        fail("Failed to load threads")(error);
+      } finally {
+        set({ threadsLoaded: true });
       }
-    } catch {
-      // ignore transient errors
-    }
-  },
-  fetchDependencyEdges: async () => {
-    try {
-      const dependencyEdges = await api.tickets.listDependencies();
-      set({ dependencyEdges });
-    } catch {
-      // A stale BLOCKED badge is a cosmetic miss, not worth a toast over.
-    }
-  },
-  fetchTickets: async () => {
-    set({ isFetchingTickets: true });
-    try {
-      // One call each, not one per ticket: `agents.list` mirrors `tickets.list` (both
-      // exclude archived), so this hydrates every agent the board can show. Previously
-      // this fanned out an `agents.get` per ticket with history — 20 tickets meant 20
-      // IPC round-trips on every mount.
-      const [tickets, agentList] = await Promise.all([api.tickets.list(), api.agents.list()]);
-      // Merged, not replaced: this is a hydrate, so it must not evict an agent the store
-      // already holds (one pushed by an `agent-updated` event, or one whose ticket was
-      // archived while its detail panel is open — both are absent from the lists above).
+    },
+
+    fetchProjects: async () => {
+      try {
+        get().setProjects(await api.projects.list());
+      } catch (error) {
+        fail("Failed to load projects")(error);
+      }
+    },
+
+    setProjects: (projects) => {
+      const { selectedProjectId, branchesByProject, fetchBranches } = get();
+      // A remembered or just-removed selection that no longer exists falls back to "All".
+      const stillSelected =
+        selectedProjectId !== null && projects.some((p) => p.id === selectedProjectId);
+      if (!stillSelected && selectedProjectId !== null) {
+        saveSelectedProjectId(null);
+      }
+      set({
+        docDrafts: Object.fromEntries(
+          Object.entries(get().docDrafts).filter(([, draft]) =>
+            projects.some((project) => project.id === draft?.projectId),
+          ),
+        ),
+        projects,
+        projectsLoaded: true,
+        selectedProjectId: stillSelected ? selectedProjectId : null,
+      });
+      for (const project of projects) {
+        if (!branchesByProject[project.id]) {
+          void fetchBranches(project.id);
+        }
+      }
+    },
+
+    setDocDraft: (id, draft) =>
+      set((state) => {
+        const docDrafts = { ...state.docDrafts };
+        if (draft) docDrafts[id] = draft;
+        else delete docDrafts[id];
+        return { docDrafts };
+      }),
+
+    fetchDocs: async (projectId) => {
+      try {
+        const docs = await api.docs.list(projectId);
+        set((s) => ({
+          docsByProject: {
+            ...s.docsByProject,
+            [projectId]: mergeDocs(s.docsByProject[projectId] ?? [], docs),
+          },
+        }));
+      } catch (error) {
+        fail("Failed to load documents")(error);
+      }
+    },
+
+    upsertDoc: (doc) =>
       set((s) => ({
-        agents: { ...s.agents, ...Object.fromEntries(agentList.map((a) => [a.id, a])) },
-        tickets,
-      }));
-      // Fire-and-forget: dependency edges are needed for the BLOCKED badge, but nothing
-      // else on this initial load depends on them, so they should not delay it.
-      void get().fetchDependencyEdges();
-    } catch (error) {
-      get().addNotification({
-        type: "error",
-        message: `Failed to load tickets: ${(error as Error).message}`,
+        docsByProject: {
+          ...s.docsByProject,
+          [doc.projectId]: mergeDocs(s.docsByProject[doc.projectId] ?? [], [doc]),
+        },
+      })),
+
+    openDoc: (projectId, docId) => {
+      saveSelectedProjectId(projectId);
+      set({
+        activeDocId: docId,
+        activeThreadId: null,
+        isSettingsOpen: false,
+        newThreadPreset: null,
+        selectedProjectId: projectId,
       });
-    } finally {
-      set({ isFetchingTickets: false });
-    }
-  },
-  getActiveAgent: () => {
-    const ticket = get().getActiveTicket();
-    if (!ticket?.agentId) {
-      return null;
-    }
-    return get().agents[ticket.agentId] ?? null;
-  },
-  getActiveTicket: () => {
-    const { activeTicketId, tickets } = get();
-    return activeTicketId ? (tickets.find((t) => t.id === activeTicketId) ?? null) : null;
-  },
-  isCreateModalOpen: false,
-  isFetchingTickets: false,
-  moveTicket: async (ticketId, newStatus) => {
-    const prev = get().tickets.find((t) => t.id === ticketId);
-    if (!prev || prev.status === newStatus) {
-      return;
-    }
+    },
 
-    set((s) => ({
-      tickets: s.tickets.map((t) =>
-        t.id === ticketId ? { ...t, status: newStatus, updatedAt: Date.now() } : t,
-      ),
-    }));
-
-    try {
-      const updated = await api.tickets.updateStatus(ticketId, newStatus);
-      set((s) => ({
-        tickets: s.tickets.map((t) => (t.id === ticketId ? updated : t)),
-      }));
-      if (newStatus === "in-progress") {
-        get().openTicket(ticketId);
+    createDoc: async (projectId) => {
+      try {
+        const doc = await api.docs.create(projectId, { markdown: "", title: "Untitled" });
+        get().upsertDoc(doc);
+        get().setDocDraft(doc.id, doc);
+        get().openDoc(projectId, doc.id);
+      } catch (error) {
+        fail("Create document failed")(error);
       }
-    } catch (error) {
-      set((s) => ({
-        tickets: s.tickets.map((t) => (t.id === ticketId ? prev : t)),
-      }));
-      get().addNotification({
-        type: "error",
-        message: `Move failed: ${(error as Error).message}`,
+    },
+
+    // Choosing an overview leaves whatever thread, document or form was filling the pane.
+    selectProject: (id) => {
+      saveSelectedProjectId(id);
+      set({
+        activeDocId: null,
+        activeThreadId: null,
+        isSettingsOpen: false,
+        newThreadPreset: null,
+        selectedProjectId: id,
       });
-    }
-  },
-  notifications: [],
-  openCreateModal: () => set({ isCreateModalOpen: true }),
-  openTicket: (ticketId) => {
-    set({ activeTicketId: ticketId });
-    navigateFn?.(`/agent/${ticketId}`);
-  },
-  remoteConfig: null,
-  removeTicket: (id) => set((s) => ({ tickets: s.tickets.filter((t) => t.id !== id) })),
-  setAcpState: (agentId, state) =>
-    set((s) => {
-      const current = s.acpStates[agentId];
-      if (current && current.updatedAt > state.updatedAt) {
-        return s;
-      }
-      return { acpStates: { ...s.acpStates, [agentId]: state } };
-    }),
-  setPlanningState: (state) =>
-    set((s) => {
-      // Same staleness guard as setAcpState: a planning turn streams many updates and
-      // ordering is not guaranteed, so an older snapshot must not clobber a newer one.
-      if (s.planningState && s.planningState.updatedAt > state.updatedAt) {
-        return s;
-      }
-      return { planningState: state };
-    }),
-  setAgent: (agent) => set((s) => ({ agents: { ...s.agents, [agent.id]: agent } })),
-  setAgentDiff: (agentId, diff) =>
-    set((s) => ({ agentDiffs: { ...s.agentDiffs, [agentId]: diff } })),
-  setCurrentBranch: (currentBranch) => set({ currentBranch }),
-  setRemoteConfig: (remoteConfig) => set({ remoteConfig }),
-  tickets: [],
-  updateAgent: (id, updates) =>
-    set((s) => ({
-      agents: {
-        ...s.agents,
-        ...(s.agents[id] ? { [id]: { ...s.agents[id], ...updates } } : {}),
-      },
-    })),
-  updateTicket: (id, updates) =>
-    set((s) => ({
-      tickets: s.tickets.map((t) => (t.id === id ? { ...t, ...updates } : t)),
-    })),
-}));
+    },
 
-export const selectTicketsByStatus = (status: TicketStatus) => (s: AppState) =>
-  s.tickets.filter((t) => t.status === status);
+    addProject: async () => {
+      try {
+        const path = await api.projects.pickDirectory();
+        if (path === null) {
+          return;
+        }
+        const project = await api.projects.add(path);
+        // projects-updated carries the canonical list; this covers the reply landing first.
+        set((s) => ({
+          projects: s.projects.some((p) => p.id === project.id)
+            ? s.projects
+            : [...s.projects, project],
+        }));
+        get().selectProject(project.id);
+        void get().fetchBranches(project.id);
+      } catch (error) {
+        fail("Add project failed")(error);
+      }
+    },
+
+    removeProject: async (id) => {
+      const { shellProjectId, activeThreadId, threads } = get();
+      if (shellProjectId === id) {
+        get().closeShell();
+      }
+      if (threads.find((t) => t.id === activeThreadId)?.projectId === id) {
+        get().closeThread();
+      }
+      try {
+        await api.projects.remove(id);
+        set((s) => ({ archivedThreads: s.archivedThreads.filter((t) => t.projectId !== id) }));
+      } catch (error) {
+        fail("Remove project failed")(error);
+      }
+    },
+
+    fetchBranches: async (projectId) => {
+      const id = (branchFetchIds[projectId] = (branchFetchIds[projectId] ?? 0) + 1);
+      try {
+        const { branches } = await api.remote.listBranches(projectId);
+        if (id === branchFetchIds[projectId]) {
+          set((s) => ({ branchesByProject: { ...s.branchesByProject, [projectId]: branches } }));
+        }
+      } catch {
+        // A stale branch list is cosmetic; the next refs change refetches it.
+      }
+    },
+
+    setThreads: (threads, archivedThreads) =>
+      set((s) => {
+        const live = new Set(threads.map((t) => t.id));
+        const tasksByThread = Object.fromEntries(
+          Object.entries(s.tasksByThread).filter(([threadId]) => live.has(threadId)),
+        );
+        const closeThread = s.activeThreadId !== null && !live.has(s.activeThreadId);
+        return {
+          activeThreadId: closeThread ? null : s.activeThreadId,
+          archivedThreads,
+          tasksByThread,
+          threads,
+        };
+      }),
+
+    upsertThread: (thread) =>
+      set((s) => {
+        if (thread.archivedAt !== null) {
+          return { threads: s.threads.filter((t) => t.id !== thread.id) };
+        }
+        const exists = s.threads.some((t) => t.id === thread.id);
+        return {
+          threads: exists
+            ? s.threads.map((t) => (t.id === thread.id ? thread : t))
+            : [thread, ...s.threads],
+        };
+      }),
+
+    setThreadTasks: (threadId, tasks) =>
+      set((s) => ({ tasksByThread: { ...s.tasksByThread, [threadId]: tasks } })),
+
+    refreshInitiativeActivity: (coordinatorId) =>
+      set((s) => ({
+        initiativeActivityVersions: {
+          ...s.initiativeActivityVersions,
+          [coordinatorId]: (s.initiativeActivityVersions[coordinatorId] ?? 0) + 1,
+        },
+      })),
+
+    setChat: (threadId, state) =>
+      set((s) => {
+        // Updates stream quickly and ordering is not guaranteed; never go backwards.
+        const current = s.chats[threadId];
+        if (current && current.updatedAt > state.updatedAt) {
+          return s;
+        }
+        return { chats: { ...s.chats, [threadId]: state } };
+      }),
+
+    setDiff: (threadId, diff) => set((s) => ({ diffs: { ...s.diffs, [threadId]: diff } })),
+
+    openThread: (threadId, panel) => {
+      set((s) => ({
+        activeDocId: null,
+        activeThreadId: threadId,
+        threadLayout: panel ? showPanel(s.threadLayout, panel) : s.threadLayout,
+        isSettingsOpen: false,
+        newThreadPreset: null,
+      }));
+      const thread = get().threads.find((t) => t.id === threadId);
+      if (thread?.unread) {
+        void api.threads.markRead(threadId).catch(() => {
+          /* the badge simply stays until the next open */
+        });
+      }
+    },
+
+    closeThread: () => set({ activeThreadId: null }),
+
+    selectDashboardCoordinator: (projectId, threadId, assignmentId) =>
+      set((s) => ({
+        dashboardCoordinators: {
+          ...s.dashboardCoordinators,
+          [projectId]: { threadId, assignmentId },
+        },
+      })),
+
+    openInitiative: (projectId, coordinatorId, assignmentId) => {
+      get().selectDashboardCoordinator(projectId, coordinatorId, assignmentId);
+      get().selectProject(projectId);
+    },
+
+    togglePanel: (panel) => set((s) => ({ threadLayout: togglePanel(s.threadLayout, panel) })),
+    showPanel: (panel) => set((s) => ({ threadLayout: showPanel(s.threadLayout, panel) })),
+    closePanel: (panel) => set((s) => ({ threadLayout: closePanel(s.threadLayout, panel) })),
+    movePanel: (panel, to) => set((s) => ({ threadLayout: movePanel(s.threadLayout, panel, to) })),
+    resizeDock: (dock, size) =>
+      set((s) => ({ threadLayout: resizeDock(s.threadLayout, dock, size) })),
+    toggleMetadata: () => set((s) => ({ threadLayout: toggleMetadata(s.threadLayout) })),
+
+    openNewThread: (preset = {}) => {
+      const current = get().newThreadPreset;
+      if (
+        current &&
+        current.projectId === preset.projectId &&
+        current.prompt === preset.prompt &&
+        current.planMode === preset.planMode
+      ) {
+        return;
+      }
+      set({ activeDocId: null, newThreadPreset: preset });
+    },
+
+    closeNewThread: () => {
+      const { activeThreadId, newThreadPreset, openThread } = get();
+      if (!newThreadPreset) {
+        return;
+      }
+      if (activeThreadId !== null) {
+        openThread(activeThreadId);
+      } else {
+        set({ newThreadPreset: null });
+      }
+    },
+
+    openSettings: () => set({ isSettingsOpen: true }),
+
+    closeSettings: () => set({ isSettingsOpen: false }),
+
+    archiveThread: async (threadId) => {
+      if (get().activeThreadId === threadId) {
+        get().closeThread();
+      }
+      try {
+        await api.threads.archive(threadId);
+      } catch (error) {
+        fail("Archive failed")(error);
+      }
+    },
+
+    unarchiveThread: async (threadId) => {
+      try {
+        await api.threads.unarchive(threadId);
+        const tasks = await api.tasks.list();
+        get().setThreadTasks(
+          threadId,
+          tasks.filter((t) => t.threadId === threadId),
+        );
+      } catch (error) {
+        fail("Restore failed")(error);
+      }
+    },
+
+    deleteThread: async (threadId) => {
+      if (get().activeThreadId === threadId) {
+        get().closeThread();
+      }
+      try {
+        await api.threads.delete(threadId);
+      } catch (error) {
+        fail("Delete failed")(error);
+      }
+    },
+
+    openArchive: () => {
+      set({ isArchiveOpen: true });
+    },
+
+    closeArchive: () => set({ isArchiveOpen: false }),
+
+    openShell: (projectId) => set({ shellProjectId: projectId }),
+
+    closeShell: () => set({ shellProjectId: null }),
+
+    moveTask: async (taskId, status) => {
+      const { tasksByThread } = get();
+      const task = Object.values(tasksByThread)
+        .flat()
+        .find((t) => t.id === taskId);
+      if (!task || task.status === status) {
+        return;
+      }
+      const patch = (next: Task) =>
+        set((s) => ({
+          tasksByThread: {
+            ...s.tasksByThread,
+            [next.threadId]: (s.tasksByThread[next.threadId] ?? []).map((t) =>
+              t.id === next.id ? next : t,
+            ),
+          },
+        }));
+      patch({ ...task, status });
+      try {
+        patch(await api.tasks.move(taskId, status));
+      } catch (error) {
+        patch(task);
+        fail("Move failed")(error);
+      }
+    },
+
+    addNotification: (n) => {
+      const id = `notif-${(notifCounter += 1)}`;
+      const notif: AppNotification = { ...n, id, timestamp: Date.now() };
+      set((s) => ({ notifications: [notif, ...s.notifications].slice(0, 20) }));
+      if (n.type === "info" || n.type === "agent-done") {
+        setTimeout(() => get().dismissNotification(id), 5000);
+      }
+    },
+
+    dismissNotification: (id) =>
+      set((s) => ({ notifications: s.notifications.filter((n) => n.id !== id) })),
+
+    setTheme: (theme) => updateAppearance(theme, get().appearance),
+    setAppearance: (appearance) => updateAppearance(get().theme, appearance),
+    syncSystemScheme: () => {
+      const { appearance, theme } = get();
+      if (appearance === "system") updateAppearance(theme, appearance);
+    },
+  };
+});
+
+/** The selected project, or null on Home. */
+export const selectSelectedProject = (s: AppState): Project | null =>
+  s.selectedProjectId === null
+    ? null
+    : (s.projects.find((p) => p.id === s.selectedProjectId) ?? null);
+
+export const selectActiveThread = (s: AppState): Thread | null =>
+  s.activeThreadId === null ? null : (s.threads.find((t) => t.id === s.activeThreadId) ?? null);
+
+// Persist the split layout. Dragging a divider fires many updates; write once it settles.
+let layoutSaveTimer: ReturnType<typeof setTimeout> | undefined;
+useStore.subscribe((state, previous) => {
+  if (state.threadLayout !== previous.threadLayout) {
+    clearTimeout(layoutSaveTimer);
+    layoutSaveTimer = setTimeout(() => saveThreadLayout(state.threadLayout), 300);
+  }
+});

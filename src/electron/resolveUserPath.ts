@@ -165,7 +165,7 @@ export async function resolveUserPath(): Promise<void> {
 
 /**
  * Verify `git` is usable. simple-git shells out to it for every worktree, diff,
- * rebase and merge, and its own failure mode is an opaque ENOENT deep inside a
+ * and rebase, and its own failure mode is an opaque ENOENT deep inside a
  * ticket action.
  *
  * Returns null when git is fine, or an actionable message when it is not.
@@ -213,7 +213,7 @@ export function assertGit(): Promise<string | null> {
 
 function gitMissingMessage(): string {
   return (
-    "git was not found on PATH. AgentForge needs git for every worktree, diff and merge.\n\n" +
+    "git was not found on PATH. AgentForge needs git for every worktree, diff and rebase.\n\n" +
     `PATH: ${process.env.PATH ?? "(unset)"}\n\n` +
     "Install git (macOS: `xcode-select --install`, or `brew install git`). If git is " +
     "installed but managed by a version manager (asdf/mise/nix), make sure it is on the " +

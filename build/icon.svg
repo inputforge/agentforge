@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- macOS icon grid: an 824px tile with a 100px margin; the system adds no mask of its own. -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#0f0e0c" />
+  <rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity="0.08" />
+  <!-- The in-app logo (src/frontend/assets/logo.svg), scaled about the tile's centre. -->
+  <g transform="translate(128 128) scale(1.5)">
+    <path fill="#67e8f9" d="M 64,160 h 32 v 32 h -32 z M 96,192 h 32 v 32 h -32 z M 128,224 h 32 v 64 h -32 z M 96,288 h 32 v 32 h -32 z M 64,320 h 32 v 32 h -32 z" />
+    <rect fill="#67e8f9" x="192" y="128" width="256" height="256" />
+    <g fill="#ffffff">
+      <rect x="240" y="176" width="48" height="48" />
+      <rect x="352" y="176" width="48" height="48" />
+      <rect x="312" y="248" width="16" height="16" />
+      <rect x="240" y="288" width="16" height="32" />
+      <rect x="272" y="288" width="16" height="32" />
+      <rect x="304" y="288" width="32" height="32" />
+      <rect x="352" y="288" width="16" height="32" />
+      <rect x="384" y="288" width="16" height="32" />
+    </g>
+  </g>
+</svg>
