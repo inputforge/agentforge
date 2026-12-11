@@ -1,13 +1,13 @@
 import { useAgentExecutables } from "../../hooks/useAgentExecutables";
 import { SettingsPanel } from "./SettingsPanel";
 
-export function AgentSettings() {
-  const { executables, refresh } = useAgentExecutables();
+export function AgentSettings({ serverId }: { serverId: string }) {
+  const { executables, refresh } = useAgentExecutables(serverId);
 
   return (
     <SettingsPanel
       title="Agent executables"
-      description="Paths available to AgentForge for new threads."
+      description="Where this server finds the agents it runs for new threads."
       action={
         <button
           type="button"

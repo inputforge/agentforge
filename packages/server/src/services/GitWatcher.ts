@@ -2,6 +2,7 @@ import { watch } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { join } from "node:path";
 
+import type { ServerEvent } from "@agentforge/common/rpc";
 import type { DiffResult, Thread } from "@agentforge/common/types";
 import { threadStmts } from "../db/index.ts";
 import { errorMeta, logger } from "../lib/logger.ts";
@@ -21,7 +22,7 @@ export function diffBase(thread: Thread): string {
   );
 }
 
-type BroadcastFn = (event: object) => void;
+type BroadcastFn = (event: ServerEvent) => void;
 
 /**
  * Pushes git state to the renderer without polling: each project's branch refs,

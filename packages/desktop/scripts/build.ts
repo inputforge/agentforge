@@ -1,18 +1,19 @@
 /**
- * Bundle Electron's main and preload.
+ * Bundle Electron's main and preload, and the local server that main starts.
  *
- * Bundling is mandatory: backend and common modules use explicit `.ts` imports,
- * and the shipped Electron runtime executes JavaScript rather than loose TypeScript.
+ * Bundling is mandatory: the packages are TypeScript sources, and the shipped Electron
+ * runtime executes JavaScript.
  *
- * The main bundle and the claude-agent-acp bundle are ESM because the latter contains
- * import.meta expressions and top-level await, which are parse-time errors in CJS. The preload bundle is CJS because sandboxed
- * Electron preload scripts cannot use ESM. Electron and node-pty stay external:
- * Electron provides its own API at runtime, while native addons cannot be inlined.
+ * Main is ESM; the preload bundle is CJS because sandboxed Electron preload scripts cannot
+ * use ESM. Electron and node-pty stay external: Electron provides its own API at runtime,
+ * while native addons cannot be inlined.
  */
 
 import { cp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { build, type BuildOptions } from "esbuild";
+
+import { buildServer } from "../../server/scripts/bundle.ts";
 
 const packageRoot = join(import.meta.dirname, "..");
 const repoRoot = join(packageRoot, "../..");
@@ -48,19 +49,6 @@ const builds = await Promise.all([
     format: "esm",
     outfile: join(outDir, "main.js"),
   }),
-  // claude-agent-acp only ships a stdio server, so it runs as a child process. Its entry
-  // is addressed by file path because the package's exports map does not expose it.
-  build({
-    ...shared,
-    entryPoints: [
-      {
-        in: join(repoRoot, "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"),
-        out: "claude-agent-acp",
-      },
-    ],
-    format: "esm",
-    outdir: outDir,
-  }),
   build({
     ...shared,
     entryPoints: [join(packageRoot, "src/preload.ts")],
@@ -68,6 +56,9 @@ const builds = await Promise.all([
     outfile: join(outDir, "preload.cjs"),
   }),
 ]);
+
+// The local server runs as a child of main, from server.js beside main.js.
+await buildServer(outDir);
 
 for (const result of builds) {
   for (const [path, output] of Object.entries(result.metafile.outputs)) {

@@ -156,6 +156,10 @@ export function NewThreadForm({
     [agentType, canCreate, command, kind, mode, onCreated, projectId, startPoint],
   );
 
+  const pickAttachments = useMemo(
+    () => (projectId ? () => api.attachments.pickForProject(projectId) : undefined),
+    [projectId],
+  );
   const loadConfig = useCallback(
     () => (projectId ? api.agents.config(projectId, agentType, command) : Promise.resolve(null)),
     [agentType, command, projectId],
@@ -188,6 +192,7 @@ export function NewThreadForm({
         onAgentChange={setAgentType}
         configSource={JSON.stringify([agentType, command])}
         loadConfig={projectId && agentReady ? loadConfig : undefined}
+        pickAttachments={pickAttachments}
         onSend={create}
         onEscape={onEscape}
       >

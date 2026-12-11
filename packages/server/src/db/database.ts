@@ -746,3 +746,68 @@ export const projectStmts = {
     },
   },
 };
+
+// ─── Paired devices ───────────────────────────────────────────────────────────
+
+export interface DeviceRow {
+  id: string;
+  publicKey: string;
+  name: string;
+  pairedAt: number;
+  lastSeenAt: number | null;
+}
+
+const DEVICE_COLS = `
+  id, public_key AS publicKey, name, paired_at AS pairedAt, last_seen_at AS lastSeenAt
+`;
+
+export const deviceStmts = {
+  byPublicKey: (publicKey: string): DeviceRow | null => {
+    const row = q<DeviceRow>(`SELECT ${DEVICE_COLS} FROM paired_devices WHERE public_key = ?`).get(
+      publicKey,
+    );
+    return row ? { ...row } : null;
+  },
+  delete: (id: string): boolean => q("DELETE FROM paired_devices WHERE id = ?").run(id).changes > 0,
+  insert: (device: DeviceRow): void => {
+    // Pairing again with the same key (a lost link, a reinstall with the same identity)
+    // renames the device instead of failing.
+    q(
+      `INSERT INTO paired_devices (id, public_key, name, paired_at, last_seen_at)
+       VALUES ($id, $publicKey, $name, $pairedAt, $lastSeenAt)
+       ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
+    ).run({
+      $id: device.id,
+      $lastSeenAt: device.lastSeenAt,
+      $name: device.name,
+      $pairedAt: device.pairedAt,
+      $publicKey: device.publicKey,
+    });
+  },
+  list: (): DeviceRow[] =>
+    q<DeviceRow>(`SELECT ${DEVICE_COLS} FROM paired_devices ORDER BY paired_at`)
+      .all()
+      .map((row) => ({ ...row })),
+  touch: (id: string, at: number): void => {
+    q("UPDATE paired_devices SET last_seen_at = ? WHERE id = ?").run(at, id);
+  },
+};
+
+export const pairingTokenStmts = {
+  insert: (id: string, secret: string, expiresAt: number): void => {
+    q("INSERT INTO pairing_tokens (id, secret, expires_at) VALUES (?, ?, ?)").run(
+      id,
+      secret,
+      expiresAt,
+    );
+  },
+  /** Deletes the token and returns its secret if it had not expired: one use, ever. */
+  redeem: (id: string, now: number): string | null =>
+    inTransaction(() => {
+      const row = q<{ secret: string; expiresAt: number }>(
+        "SELECT secret, expires_at AS expiresAt FROM pairing_tokens WHERE id = ?",
+      ).get(id);
+      q("DELETE FROM pairing_tokens WHERE id = ? OR expires_at <= ?").run(id, now);
+      return row && row.expiresAt > now ? row.secret : null;
+    }),
+};

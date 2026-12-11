@@ -22,6 +22,7 @@ import { threadStatusView } from "../../lib/threadStatus";
 import { useStore } from "../../store";
 import type { Project, ProjectDocSummary, Thread } from "../../types";
 import { IconButton } from "../layout/IconButton";
+import { serverStatusView } from "../servers/serverStatus";
 
 interface ProjectCounts {
   live: number;
@@ -340,6 +341,8 @@ export function ProjectSidebar({
   onOpenArchive: () => void;
 }) {
   const projects = useStore((s) => s.projects);
+  const servers = useStore((s) => s.servers);
+  const projectsByServer = useStore((s) => s.projectsByServer);
   const allSelected = useStore(
     (s) => s.selectedProjectId === null && s.activeThreadId === null && s.activeDocId === null,
   );
@@ -388,13 +391,35 @@ export function ProjectSidebar({
       </div>
 
       <nav className="flex-1 overflow-y-auto">
-        {projects.map((project) => (
-          <ProjectRow
-            key={project.id}
-            project={project}
-            counts={countsByProject.get(project.id) ?? NO_COUNTS}
-          />
-        ))}
+        {servers.length > 1
+          ? servers.map((server) => {
+              const status = serverStatusView(server);
+              return (
+                <section key={server.id} aria-label={server.name}>
+                  <div
+                    className="flex h-7 items-center gap-2 px-3 pt-2"
+                    title={`${server.address ?? "This computer"} · ${status.label}`}
+                  >
+                    <span className={status.dot} />
+                    <span className="section-label truncate">{server.name}</span>
+                  </div>
+                  {(projectsByServer[server.id] ?? []).map((project) => (
+                    <ProjectRow
+                      key={project.id}
+                      project={project}
+                      counts={countsByProject.get(project.id) ?? NO_COUNTS}
+                    />
+                  ))}
+                </section>
+              );
+            })
+          : projects.map((project) => (
+              <ProjectRow
+                key={project.id}
+                project={project}
+                counts={countsByProject.get(project.id) ?? NO_COUNTS}
+              />
+            ))}
       </nav>
 
       <div className="flex items-center gap-1 h-10 px-2 flex-shrink-0 border-t border-line">

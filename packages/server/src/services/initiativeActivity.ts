@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import type { SessionEvent } from "@agentforge/common/ipc";
+import type { ServerEvent } from "@agentforge/common/rpc";
 import type {
   HandoffRecipient,
   InitiativeActivity,
@@ -8,7 +8,7 @@ import type {
   Thread,
 } from "@agentforge/common/types";
 import { initiativeActivityStmts, taskStmts, threadStmts } from "../db/index.ts";
-import { broadcastNotification } from "../ipc/broadcast.ts";
+import { broadcastNotification } from "../api/broadcast.ts";
 
 const PAGE_SIZE = 10;
 const activityId = z.number().int().positive();
@@ -27,7 +27,7 @@ function activityChanged(coordinatorId: string): void {
   broadcastNotification({
     coordinatorId,
     type: "initiative-activity-updated",
-  } satisfies SessionEvent);
+  } satisfies ServerEvent);
 }
 
 export function handoffFor(thread: Thread): HandoffRecipient {

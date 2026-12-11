@@ -26,14 +26,16 @@ export function resolveClaudePath(): string | null {
 }
 
 /**
- * The adapter is bundled next to main.js by packages/desktop/scripts/build.ts. It is a separate
- * entry because claude-agent-acp only exposes a stdio server, not an embeddable agent.
+ * The adapter is bundled next to server.js by packages/server/scripts/bundle.ts. It is a
+ * separate entry because claude-agent-acp only exposes a stdio server, not an embeddable
+ * agent.
  */
 const AGENT_ENTRY = join(import.meta.dirname, "claude-agent-acp.js");
 
 /**
- * Runs the bundled claude-agent-acp adapter as a child process on Electron's own Node
- * (`ELECTRON_RUN_AS_NODE`), so no external `node` is needed. The adapter finds the user's
+ * Runs the bundled claude-agent-acp adapter as a child process on the server's own runtime:
+ * plain Node when headless, Electron's Node inside the desktop app (`ELECTRON_RUN_AS_NODE`
+ * is a no-op for plain Node), so no other `node` is needed. The adapter finds the user's
  * `claude` through CLAUDE_CODE_EXECUTABLE; its own per-arch fallback does not exist
  * inside an asar, hence resolving from PATH here.
  *

@@ -116,11 +116,11 @@ export function registerAppScheme(): void {
  * the source tree and do not exist on a user's machine. `getAppPath()` is resolved
  * by Electron at runtime and is symmetric across dev
  * and packaged *provided* Electron is pointed at the project (`electron .`) rather
- * than at the script (`electron packages/desktop/out/main.cjs`) — the latter returns
- * packages/desktop/out instead of the root. Both `dev:electron` scripts use `electron .`
+ * than at the script (`electron out/main.js`) — the latter returns `out/` instead of
+ * the package root. Both `dev:electron` scripts run `electron .` in packages/desktop
  * for exactly this reason.
  *
- *   dev:      <repo>/                    → <repo>/out/client
+ *   dev:      packages/desktop/          → packages/desktop/out/client
  *   packaged: …/Resources/app.asar       → app.asar/out/client
  */
 function appRoot(): string {
@@ -134,7 +134,7 @@ function clientDir(): string {
 
 /** Absolute path to the bundled preload. Always a sibling of main.js. */
 export function preloadPath(): string {
-  return join(appRoot(), "out", "electron", "preload.cjs");
+  return join(appRoot(), "out", "preload.cjs");
 }
 
 /** Is `candidate` inside `root`? Prefix check on resolved, separator-terminated paths. */

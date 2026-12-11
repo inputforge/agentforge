@@ -1,111 +1,116 @@
 /**
- * Main-side IPC dispatch: the only door between the renderer and the backend.
+ * Main-side IPC dispatch: the only door between the renderer and the servers.
  *
- * Split out of main.ts so it is a testable unit rather than a closure inside the
- * boot sequence — the envelope round-trip (backend throws → renderer sees a clean
- * message) is the kind of thing that must be verified against the real code, not a
- * reimplementation of it.
- *
- * Deliberately does NOT import `ipcEnvelope`'s preload half or anything from
- * `packages/server/src/` beyond the bridge type it is handed.
+ * The renderer is untrusted input, even in Electron: a compromised renderer, or a script
+ * injected through agent-authored markdown, can send arbitrary payloads on these channels.
+ * Method names are checked against the contracts' allowlists before anything is dispatched,
+ * and every PTY payload is type-checked.
  */
 
 import { ipcMain } from "electron";
 
 import {
+  CLIENT_METHOD_NAMES,
+  type ClientMethod,
+  IPC_CLIENT,
   IPC_INVOKE,
-  IPC_METHOD_NAMES,
   IPC_PTY_RESIZE,
   IPC_PTY_SUBSCRIBE,
   IPC_PTY_UNSUBSCRIBE,
   IPC_PTY_WRITE,
-  type IpcMethod,
 } from "@agentforge/common/ipc";
+import { SERVER_METHOD_NAMES, type ServerMethod } from "@agentforge/common/rpc";
 import { failure, type IpcReply } from "./ipcEnvelope.ts";
 import { createLogger } from "./logger.ts";
 
 const log = createLogger("ipc");
 
-/**
- * The subset of the backend bridge this module needs.
- *
- * Structural, not an import of `BackendBridge`, so the dispatch can be exercised
- * with a stub — and so this file has no reason to reach into packages/server/src/.
- */
+/** Structural, so the dispatch can be exercised with a stub. */
 export interface IpcTarget {
-  handlers: Record<string, (...args: never[]) => unknown>;
+  call(serverId: string, method: string, args: unknown[]): Promise<unknown>;
+  client: Record<ClientMethod, (...args: never[]) => unknown>;
   pty: {
-    subscribe(sessionId: string): void;
-    unsubscribe(sessionId: string): void;
-    write(sessionId: string, data: string): void;
-    resize(sessionId: string, cols: number, rows: number): void;
+    subscribe(serverId: string, sessionId: string): void;
+    unsubscribe(serverId: string, sessionId: string): void;
+    write(serverId: string, sessionId: string, data: string): void;
+    resize(serverId: string, sessionId: string, cols: number, rows: number): void;
   };
 }
 
-export function registerIpc(bridge: IpcTarget): void {
-  /**
-   * The renderer is untrusted input, even in Electron: a compromised renderer — or
-   * any script injected into agent-authored markdown — can send arbitrary payloads
-   * on this channel. So the method name is checked against the contract's allowlist
-   * before dispatch; a caller-supplied string never indexes the handler map.
-   */
-  ipcMain.handle(IPC_INVOKE, async (_event, method: unknown, args: unknown): Promise<IpcReply> => {
-    if (typeof method !== "string" || !IPC_METHOD_NAMES.includes(method as IpcMethod)) {
-      log.warn(`rejected unknown IPC method: ${String(method)}`);
-      return { error: `unknown method: ${String(method)}`, ok: false };
+async function reply(label: string, work: () => unknown): Promise<IpcReply> {
+  try {
+    return { ok: true, value: await work() };
+  } catch (error) {
+    // Returned, never thrown: Electron would rewrite a thrown message to "Error invoking
+    // remote method …", and the renderer shows `.message` raw. See ipcEnvelope.ts.
+    log.warn(`${label} failed:`, error instanceof Error ? error.message : error);
+    return failure(error);
+  }
+}
+
+const isString = (value: unknown): value is string => typeof value === "string";
+
+export function registerIpc(target: IpcTarget): void {
+  ipcMain.handle(
+    IPC_INVOKE,
+    (_event, serverId: unknown, method: unknown, args: unknown): Promise<IpcReply> => {
+      if (!isString(serverId) || !isString(method) || !Array.isArray(args)) {
+        return Promise.resolve({ error: "malformed call", ok: false });
+      }
+      if (!SERVER_METHOD_NAMES.includes(method as ServerMethod)) {
+        log.warn(`rejected unknown server method: ${method}`);
+        return Promise.resolve({ error: `unknown method: ${method}`, ok: false });
+      }
+      return reply(method, () => target.call(serverId, method, args));
+    },
+  );
+
+  ipcMain.handle(IPC_CLIENT, (_event, method: unknown, args: unknown): Promise<IpcReply> => {
+    if (!isString(method) || !CLIENT_METHOD_NAMES.includes(method as ClientMethod)) {
+      log.warn(`rejected unknown client method: ${String(method)}`);
+      return Promise.resolve({ error: `unknown method: ${String(method)}`, ok: false });
     }
     if (!Array.isArray(args)) {
-      log.warn(`rejected non-array args for ${method}`);
-      return { error: "args must be an array", ok: false };
+      return Promise.resolve({ error: "args must be an array", ok: false });
     }
+    const handler = target.client[method as ClientMethod] as (...a: unknown[]) => unknown;
+    return reply(method, () => handler(...args));
+  });
 
-    try {
-      const handler = bridge.handlers[method] as (...handlerArgs: unknown[]) => unknown;
-      return { ok: true, value: await handler(...args) };
-    } catch (error) {
-      // Returned, never thrown — Electron would rewrite a thrown message to
-      // "Error invoking remote method 'af:invoke': …" and the renderer prints
-      // `.message` raw at ~20 sites. See ipcEnvelope.ts.
-      //
-      // Because this is a returned failure rather than a rejection, nothing else
-      // will ever log it: the stack dies here unless it is logged here.
-      log.error(`${method} failed:`, error);
-      return failure(error);
+  // PTY traffic is fire-and-forget: keystrokes must not pay a round trip.
+  ipcMain.on(IPC_PTY_SUBSCRIBE, (_event, serverId: unknown, sessionId: unknown) => {
+    if (isString(serverId) && isString(sessionId)) {
+      target.pty.subscribe(serverId, sessionId);
     }
   });
 
-  // PTY traffic is fire-and-forget: keystrokes must not pay a round-trip, and
-  // there is nothing useful to return. Each payload is still type-checked — `on`
-  // handlers get whatever the renderer sends.
-  ipcMain.on(IPC_PTY_SUBSCRIBE, (_event, sessionId: unknown) => {
-    if (typeof sessionId === "string") {
-      bridge.pty.subscribe(sessionId);
+  ipcMain.on(IPC_PTY_UNSUBSCRIBE, (_event, serverId: unknown, sessionId: unknown) => {
+    if (isString(serverId) && isString(sessionId)) {
+      target.pty.unsubscribe(serverId, sessionId);
     }
   });
 
-  ipcMain.on(IPC_PTY_UNSUBSCRIBE, (_event, sessionId: unknown) => {
-    if (typeof sessionId === "string") {
-      bridge.pty.unsubscribe(sessionId);
+  ipcMain.on(IPC_PTY_WRITE, (_event, serverId: unknown, sessionId: unknown, data: unknown) => {
+    if (isString(serverId) && isString(sessionId) && isString(data)) {
+      target.pty.write(serverId, sessionId, data);
     }
   });
 
-  ipcMain.on(IPC_PTY_WRITE, (_event, sessionId: unknown, data: unknown) => {
-    if (typeof sessionId === "string" && typeof data === "string") {
-      bridge.pty.write(sessionId, data);
-    }
-  });
-
-  ipcMain.on(IPC_PTY_RESIZE, (_event, sessionId: unknown, cols: unknown, rows: unknown) => {
-    // Non-integer or non-positive dimensions reach ioctl(TIOCSWINSZ) and can wedge
-    // the pty, so they are bounded here rather than in the backend.
-    if (
-      typeof sessionId === "string" &&
-      Number.isInteger(cols) &&
-      Number.isInteger(rows) &&
-      (cols as number) > 0 &&
-      (rows as number) > 0
-    ) {
-      bridge.pty.resize(sessionId, cols as number, rows as number);
-    }
-  });
+  ipcMain.on(
+    IPC_PTY_RESIZE,
+    (_event, serverId: unknown, sessionId: unknown, cols: unknown, rows: unknown) => {
+      // Non-integer or non-positive dimensions reach ioctl(TIOCSWINSZ) and can wedge the
+      // pty; the server checks again, but there is no reason to send them.
+      if (
+        isString(serverId) &&
+        isString(sessionId) &&
+        Number.isInteger(cols) &&
+        Number.isInteger(rows) &&
+        (cols as number) > 0 &&
+        (rows as number) > 0
+      ) {
+        target.pty.resize(serverId, sessionId, cols as number, rows as number);
+      }
+    },
+  );
 }

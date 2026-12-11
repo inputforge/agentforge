@@ -1,28 +1,20 @@
 /**
- * Backend entry point for Electron's main process.
+ * The backend's lifecycle: database, git watchers, agent sessions and the handlers that
+ * expose them.
  *
- * This module owns the whole backend lifecycle and is deliberately Electron-agnostic:
- * nothing under `packages/server/src/` imports `electron`. Main injects `send` (the only push
- * path to the renderer), `dataDir` (where the app-scoped database lives — a packaged
- * app's cwd is `/`, so `process.cwd()` is never usable) and `pickDirectory` (the OS
- * folder picker, for adding projects).
+ * Knows nothing about connections: `server.ts` owns the sockets and installs the broadcast
+ * sink before calling this. `dataDir` is explicit because a packaged app's cwd is `/`.
  */
 
-import type { IpcHandlers } from "@agentforge/common/ipc";
-import type { PromptAttachment } from "@agentforge/common/types";
+import type { ServerHandlers } from "@agentforge/common/rpc";
 import { initDb, threadStmts } from "./db/index.ts";
 import {
   broadcastNotification,
   createHandlers,
-  initBroadcast,
   killAllShellSessions,
   resetBroadcast,
-  resizeShell,
-  type SendFn,
-  subscribeShell,
-  unsubscribeShell,
-  writeShell,
-} from "./ipc/index.ts";
+  type ServerControl,
+} from "./api/index.ts";
 import { logger } from "./lib/logger.ts";
 import { createAgentforgeTools } from "./services/agentforgeTools.ts";
 import { gitWatcher } from "./services/GitWatcher.ts";
@@ -30,29 +22,20 @@ import { ProjectService } from "./services/ProjectService.ts";
 import { ThreadService } from "./services/ThreadService.ts";
 import { threadSessions } from "./services/ThreadSessionManager.ts";
 
-/** Total budget for tearing down every PTY and agent — Electron must not wait on a hung agent. */
+/** Total budget for tearing down every PTY and agent: a quit must not wait on a hung agent. */
 const SHUTDOWN_BUDGET_MS = 5000;
 
 const log = logger.child("bootstrap");
 
-export interface BackendBridge {
-  handlers: IpcHandlers;
-  pty: {
-    /** Begins forwarding output; replays scrollback first. */
-    subscribe(sessionId: string): void;
-    unsubscribe(sessionId: string): void;
-    write(sessionId: string, data: string): void;
-    resize(sessionId: string, cols: number, rows: number): void;
-  };
+export interface Backend {
+  handlers: ServerHandlers;
   shutdown(): Promise<void>;
 }
 
 export interface StartBackendOptions {
   /** Directory holding `agentforge.db`. */
   dataDir: string;
-  send: SendFn;
-  pickDirectory: () => Promise<string | null>;
-  pickAttachments: () => Promise<PromptAttachment[]>;
+  server: ServerControl;
 }
 
 /**
@@ -83,10 +66,7 @@ async function teardown(): Promise<void> {
   log.info("backend shutdown complete", { agents: live });
 }
 
-export async function startBackend(opts: StartBackendOptions): Promise<BackendBridge> {
-  // Attach the renderer first so startup broadcasts are delivered.
-  initBroadcast(opts.send);
-
+export async function startBackend(opts: StartBackendOptions): Promise<Backend> {
   const threads = new ThreadService(broadcastNotification);
   const projects = new ProjectService(broadcastNotification);
   threadSessions.provideTools((thread) => createAgentforgeTools(thread, threads));
@@ -101,18 +81,7 @@ export async function startBackend(opts: StartBackendOptions): Promise<BackendBr
   let shutdownPromise: Promise<void> | null = null;
 
   return {
-    handlers: createHandlers({
-      pickAttachments: opts.pickAttachments,
-      pickDirectory: opts.pickDirectory,
-      projects,
-      threads,
-    }),
-    pty: {
-      resize: resizeShell,
-      subscribe: subscribeShell,
-      unsubscribe: unsubscribeShell,
-      write: writeShell,
-    },
+    handlers: createHandlers({ projects, server: opts.server, threads }),
     shutdown: () => {
       shutdownPromise ??= teardown();
       return shutdownPromise;

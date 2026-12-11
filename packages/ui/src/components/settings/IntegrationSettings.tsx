@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 
-import type { IntegrationProvider } from "@agentforge/common/ipc";
+import type { IntegrationProvider } from "@agentforge/common/rpc";
 import { api } from "../../lib/api";
 import type { IntegrationConfig, LinearTeam } from "../../types";
 import { Select } from "../ui/Select";
@@ -11,9 +11,12 @@ const primaryButton = "btn-primary h-8 disabled:opacity-40";
 const secondaryButton = "btn-secondary h-8 disabled:opacity-40";
 
 export function IntegrationSettings({
+  serverId,
   provider,
   projectId,
 }: {
+  /** The server whose settings these are; a project's own server when `projectId` is set. */
+  serverId: string;
   provider: IntegrationProvider;
   projectId: string | null;
 }) {
@@ -26,7 +29,7 @@ export function IntegrationSettings({
       return;
     }
     let active = true;
-    void api.integrations.getConfig(provider, projectId).then(
+    void api.integrations.getConfig(serverId, provider, projectId).then(
       (value) => {
         if (active) {
           setConfig(value);
@@ -43,7 +46,7 @@ export function IntegrationSettings({
     return () => {
       active = false;
     };
-  }, [provider, projectId, loading]);
+  }, [serverId, provider, projectId, loading]);
 
   if (!config) {
     return (
@@ -66,14 +69,23 @@ export function IntegrationSettings({
     );
   }
 
-  return <IntegrationForm provider={provider} projectId={projectId} initialConfig={config} />;
+  return (
+    <IntegrationForm
+      serverId={serverId}
+      provider={provider}
+      projectId={projectId}
+      initialConfig={config}
+    />
+  );
 }
 
 function IntegrationForm({
+  serverId,
   provider,
   projectId,
   initialConfig,
 }: {
+  serverId: string;
   provider: IntegrationProvider;
   projectId: string | null;
   initialConfig: IntegrationConfig;
@@ -130,7 +142,7 @@ function IntegrationForm({
       void run(
         "token",
         async () => {
-          await api.integrations.saveConfig(provider, { pat: token.trim() }, null);
+          await api.integrations.saveConfig(serverId, provider, { pat: token.trim() }, null);
           setConfig({ ...config, hasPat: true });
           setToken("");
         },
@@ -148,8 +160,8 @@ function IntegrationForm({
           const data: Record<string, string> = github
             ? { owner: owner.trim(), repo: repo.trim() }
             : { teamId };
-          await api.integrations.saveConfig(provider, data, projectId);
-          updateSource(await api.integrations.getConfig(provider, projectId));
+          await api.integrations.saveConfig(serverId, provider, data, projectId);
+          updateSource(await api.integrations.getConfig(serverId, provider, projectId));
         },
         "Changes saved.",
       );
@@ -184,7 +196,7 @@ function IntegrationForm({
                   void run(
                     "token",
                     async () => {
-                      await api.integrations.disconnectAccount(provider);
+                      await api.integrations.disconnectAccount(serverId, provider);
                       setConfig({ ...config, hasPat: false });
                       setTeams(undefined);
                     },
@@ -243,8 +255,8 @@ function IntegrationForm({
                 void run(
                   "reset",
                   async () => {
-                    await api.integrations.deleteConfig(provider, projectId);
-                    updateSource(await api.integrations.getConfig(provider, projectId));
+                    await api.integrations.deleteConfig(serverId, provider, projectId);
+                    updateSource(await api.integrations.getConfig(serverId, provider, projectId));
                   },
                   global ? "Default cleared." : "Inherited values restored.",
                 )
@@ -304,7 +316,7 @@ function IntegrationForm({
                   disabled={!!busy || !config.hasPat}
                   onClick={() =>
                     void run("teams", async () =>
-                      setTeams(await api.integrations.linear.listTeams()),
+                      setTeams(await api.integrations.linear.listTeams(serverId)),
                     )
                   }
                 >

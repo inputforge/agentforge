@@ -6,6 +6,7 @@ import { IconButton } from "./components/layout/IconButton";
 import { PaneBar, PaneHeading, PaneTitle } from "./components/layout/PaneBar";
 import { NotificationToast } from "./components/NotificationToast";
 import { ProjectSidebar } from "./components/projects/ProjectSidebar";
+import { AddProjectDialog } from "./components/projects/AddProjectDialog";
 import { SettingsPage } from "./components/settings/SettingsPage";
 import { ShellTerminal } from "./components/ShellTerminal";
 import { NewThreadPage } from "./components/thread/NewThreadPage";
@@ -73,6 +74,7 @@ export function App() {
   const openArchive = useStore((s) => s.openArchive);
   const closeArchive = useStore((s) => s.closeArchive);
   const isSettingsOpen = useStore((s) => s.isSettingsOpen);
+  const isAddProjectOpen = useStore((s) => s.isAddProjectOpen);
   const closeSettings = useStore((s) => s.closeSettings);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const restoreSettingsFocus = useRef(false);
@@ -109,6 +111,7 @@ export function App() {
       {shellProjectId && (
         <ShellTerminal key={shellProjectId} projectId={shellProjectId} onClose={closeShell} />
       )}
+      {isAddProjectOpen && <AddProjectDialog />}
       <NotificationToast />
     </SessionSocketProvider>
   );

@@ -19,12 +19,12 @@ function HandoffRow({ entry }: { entry: InitiativeActivity }) {
   const acknowledge = useCallback(async () => {
     setAcknowledging(true);
     try {
-      await api.initiatives.acknowledgeHandoff(entry.id);
+      await api.initiatives.acknowledgeHandoff(entry.coordinatorId, entry.id);
     } catch (error) {
       addNotification({ message: (error as Error).message, type: "error" });
       setAcknowledging(false);
     }
-  }, [addNotification, entry.id]);
+  }, [addNotification, entry.coordinatorId, entry.id]);
   return (
     <li className="flex flex-wrap items-start justify-between gap-2 px-4 py-2">
       <div className="min-w-0 flex-1">

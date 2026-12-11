@@ -13,20 +13,21 @@
 import { app } from "electron";
 
 import { countNeedsAttention } from "@agentforge/common/attention";
-import type { IpcHandlers } from "@agentforge/common/ipc";
+import type { Thread } from "@agentforge/common/types";
 import { createLogger } from "./logger.ts";
 
 const log = createLogger("badge");
 
 /**
- * Recompute the badge from current state, through the same handler the renderer calls, so
- * the counting rule (`countNeedsAttention`, in `common/`) has one definition.
+ * Recompute the badge from every connected server's threads, through the same method the
+ * renderer calls, so the counting rule (`countNeedsAttention`, in `common/`) has one
+ * definition.
  *
  * `setBadgeCount` is macOS/Linux; on Windows it no-ops. Passing 0 clears it.
  */
-export async function refreshBadge(handlers: IpcHandlers): Promise<void> {
+export async function refreshBadge(listThreads: () => Promise<Thread[]>): Promise<void> {
   try {
-    const threads = await handlers["threads.list"]();
+    const threads = await listThreads();
     const count = countNeedsAttention(threads);
     app.setBadgeCount(count);
     log.debug("badge set", { count, threads: threads.length });

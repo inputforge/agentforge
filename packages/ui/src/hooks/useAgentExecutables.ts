@@ -13,8 +13,8 @@ export interface AgentExecutables {
   codex: AgentExecutable;
 }
 
-/** Where the agents' binaries resolve to; undefined while checking. */
-export function useAgentExecutables(): {
+/** Where the agents' binaries resolve to on a server; undefined while checking. */
+export function useAgentExecutables(serverId: string): {
   executables: AgentExecutables | undefined;
   refresh: () => void;
 } {
@@ -25,33 +25,34 @@ export function useAgentExecutables(): {
       return;
     }
     let active = true;
-    void Promise.allSettled([api.agents.claudePath(), api.integrations.codex.status()]).then(
-      ([claude, codex]) => {
-        if (!active) {
-          return;
-        }
-        setExecutables({
-          claude: {
-            detail:
-              claude.status === "fulfilled"
-                ? "Install Claude Code on your PATH or set CLAUDE_CODE_EXECUTABLE."
-                : "Could not check the Claude Code path.",
-            path: claude.status === "fulfilled" ? claude.value : null,
-          },
-          codex: {
-            detail:
-              codex.status === "fulfilled"
-                ? (codex.value.error ?? "Install codex-acp on your PATH or set CODEX_ACP_PATH.")
-                : "Could not check the Codex path.",
-            path: codex.status === "fulfilled" ? codex.value.binaryPath : null,
-          },
-        });
-      },
-    );
+    void Promise.allSettled([
+      api.agents.claudePath(serverId),
+      api.integrations.codex.status(serverId),
+    ]).then(([claude, codex]) => {
+      if (!active) {
+        return;
+      }
+      setExecutables({
+        claude: {
+          detail:
+            claude.status === "fulfilled"
+              ? "Install Claude Code on your PATH or set CLAUDE_CODE_EXECUTABLE."
+              : "Could not check the Claude Code path.",
+          path: claude.status === "fulfilled" ? claude.value : null,
+        },
+        codex: {
+          detail:
+            codex.status === "fulfilled"
+              ? (codex.value.error ?? "Install codex-acp on your PATH or set CODEX_ACP_PATH.")
+              : "Could not check the Codex path.",
+          path: codex.status === "fulfilled" ? codex.value.binaryPath : null,
+        },
+      });
+    });
     return () => {
       active = false;
     };
-  }, [executables]);
+  }, [executables, serverId]);
 
   const refresh = useCallback(() => setExecutables(undefined), []);
   return { executables, refresh };

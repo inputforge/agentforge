@@ -3,7 +3,6 @@ import { ArrowUp, LoaderCircle, Paperclip, Square, X } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, KeyboardEvent, ReactNode } from "react";
 
-import { api } from "../../lib/api";
 import { IconButton } from "../layout/IconButton";
 import { useStore } from "../../store";
 import type {
@@ -43,6 +42,8 @@ interface ThreadComposerProps {
   preferredConfig?: AgentConfigChoice;
   loadConfig?: () => Promise<AgentConfigOption[] | null>;
   onSend: (draft: ComposerDraft) => Promise<void>;
+  /** Picks files on the server the prompt goes to; absent while there is none yet. */
+  pickAttachments?: () => Promise<PromptAttachment[]>;
   onEscape?: () => void;
   onStop?: () => Promise<void>;
   /** With `onStop`: a message joins the running turn instead of waiting for it to end. */
@@ -91,6 +92,7 @@ export function ThreadComposer({
   preferredConfig,
   loadConfig,
   onSend,
+  pickAttachments,
   onEscape,
   onStop,
   requireText,
@@ -158,7 +160,10 @@ export function ThreadComposer({
   const pickFiles = useCallback(async () => {
     setPickingFiles(true);
     try {
-      const files = await api.attachments.pick();
+      if (!pickAttachments) {
+        return;
+      }
+      const files = await pickAttachments();
       setAttachments((previous) => [
         ...new Map([...previous, ...files].map((file) => [file.path, file])).values(),
       ]);
@@ -167,7 +172,7 @@ export function ThreadComposer({
     } finally {
       setPickingFiles(false);
     }
-  }, [addNotification]);
+  }, [addNotification, pickAttachments]);
 
   const fetchConfig = useCallback(async () => {
     if (!loadConfig || loadingConfig) {
@@ -283,7 +288,7 @@ export function ThreadComposer({
             icon={Paperclip}
             label="Attach files"
             onClick={pickFiles}
-            disabled={pickingFiles}
+            disabled={pickingFiles || !pickAttachments}
           />
           <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
             <AgentPicker

@@ -1,5 +1,9 @@
 /**
- * Electron main — the whole backend runs in this process. There is no HTTP server.
+ * Electron main: the window, the OS surface, and a router to every server.
+ *
+ * The backend is not in this process. Main starts the local server as a child
+ * (`localServer.ts`), connects to it and to any paired remote servers
+ * (`serverRegistry.ts`), and forwards each renderer call to the server it names.
  *
  * ── Startup order is load-bearing ──────────────────────────────────────────────
  *   1. `app.setName()`                    before ANY getPath("userData"), or dev
@@ -11,15 +15,14 @@
  *   3. `await resolveUserPath()`          before ANYTHING spawns — a Dock launch
  *                                         has launchd's PATH, not the user's
  *   4. `await app.whenReady()`
- *   5. `await startBackend()`             the DB is app-scoped (userData); projects
- *                                         are added from the UI, never at boot
+ *   5. start the local server             its data directory is userData, so the
+ *                                         database is app-scoped; projects are added
+ *                                         from the UI, never at boot
  *   6. register IPC                       before the window can invoke anything
  *   7. `createWindow()`
- *
- * `packages/server/src/` never imports `electron`. Main injects `send`, wiring the
- * backend's only push path to `webContents.send`.
  */
 
+import { readFile, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import {
@@ -30,14 +33,26 @@ import {
   type OpenDialogOptions,
 } from "electron";
 
-import { startBackend, type BackendBridge } from "@agentforge/server/bootstrap";
-import { IPC_EVENT, type SessionEvent } from "@agentforge/common/ipc";
+import {
+  type ClientEvent,
+  IPC_CLIENT_EVENT,
+  IPC_EVENT,
+  IPC_PTY_DATA,
+  IPC_PTY_EXIT,
+  LOCAL_SERVER_ID,
+} from "@agentforge/common/ipc";
+import type { ServerEvent } from "@agentforge/common/rpc";
+import type { PromptAttachment, Thread } from "@agentforge/common/types";
+import { loadOrCreateIdentity } from "@agentforge/protocol";
 import { refreshBadge } from "./badge.ts";
+import { LocalServer } from "./localServer.ts";
 import { createLogger, logFilePath } from "./logger.ts";
 import { buildMenu } from "./menu.ts";
 import { notifyIfUnfocused } from "./osNotifications.ts";
 import { registerIpc } from "./registerIpc.ts";
 import { assertGit, resolveUserPath } from "./resolveUserPath.ts";
+import type { ServerConnection } from "./serverConnection.ts";
+import { ServerRegistry } from "./serverRegistry.ts";
 import {
   APP_ORIGIN,
   applyCsp,
@@ -50,7 +65,11 @@ import {
 const log = createLogger("main");
 
 let mainWindow: Win | null = null;
-let backend: BackendBridge | null = null;
+let localServer: LocalServer | null = null;
+let servers: ServerRegistry | null = null;
+
+/** Uploads larger than this are refused before they are read into memory. */
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 // ─── Step 1+2: must run synchronously, before ready ────────────────────────────
 
@@ -113,22 +132,20 @@ process.on("unhandledRejection", (reason) => reportFatal("unhandledRejection", r
  * Teardown state machine.
  *
  * This is what stops orphaned agents, PTYs and git processes. Electron's default
- * quit does not wait for anything, so a plain Cmd+Q would leave live agent
- * processes and half-written worktrees behind. `before-quit` is the only hook that
- * can hold the quit open long enough to reap them.
+ * quit does not wait for anything, so a plain Cmd+Q would kill the local server before
+ * it reaped its agents. `before-quit` is the only hook that can hold the quit open long
+ * enough. (Remote servers keep running: they are not this app's to stop.)
  */
 type QuitState = "running" | "shutting-down" | "done";
 let quitState: QuitState = "running";
 
 async function shutdownBackend(): Promise<void> {
-  if (backend === null) {
-    return;
-  }
+  servers?.stopAll();
   try {
-    await backend.shutdown();
+    await localServer?.stop();
   } catch (error) {
     // A failed teardown must not wedge quit — the user asked to leave.
-    log.error("backend shutdown failed:", error);
+    log.error("local server shutdown failed:", error);
   }
 }
 
@@ -146,7 +163,7 @@ app.on("before-quit", (event) => {
   }
 
   quitState = "shutting-down";
-  log.info("quitting: tearing down backend");
+  log.info("quitting: stopping the local server");
 
   void shutdownBackend().then(() => {
     quitState = "done";
@@ -162,18 +179,22 @@ function requestQuit(): void {
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 
+function sendClientEvent(event: ClientEvent): void {
+  send(IPC_CLIENT_EVENT, event);
+}
+
 /**
- * Focus the window and tell the renderer to open `threadId`.
+ * Focus the window and tell the renderer to open a thread.
  *
  * Only called from an OS notification click. Focus first, so the renderer navigates inside
  * a window the user can already see.
  *
  * `webContents.send` before the renderer has loaded is dropped silently, and a notification
- * can fire before the window exists at all (the backend starts at step 6, the window at
- * step 8, and a resumed agent can fail immediately). So delivery waits for the load when
+ * can fire before the window exists at all (the server starts at step 5, the window at
+ * step 7, and a resumed agent can fail immediately). So delivery waits for the load when
  * one is in flight rather than firing into a void.
  */
-function focusThread(threadId: string): void {
+function focusThread(serverId: string, threadId: string): void {
   if (mainWindow === null || mainWindow.isDestroyed()) {
     // window-all-closed quits, so no window means the app is starting or going away.
     // Nothing to focus and nowhere to route: dropping is the honest outcome.
@@ -188,58 +209,63 @@ function focusThread(threadId: string): void {
   window.show();
   window.focus();
 
-  const event: SessionEvent = { threadId, type: "focus-thread" };
+  const event: ClientEvent = { serverId, threadId, type: "focus-thread" };
   if (window.webContents.isLoading()) {
     window.webContents.once("did-finish-load", () => {
-      window.webContents.send(IPC_EVENT, event);
+      window.webContents.send(IPC_CLIENT_EVENT, event);
     });
     return;
   }
-  window.webContents.send(IPC_EVENT, event);
+  window.webContents.send(IPC_CLIENT_EVENT, event);
+}
+
+/** Every connected server's threads. A server that fails to answer counts as none. */
+async function listAllThreads(): Promise<Thread[]> {
+  const lists = await Promise.all(
+    (servers?.connected() ?? []).map(
+      (connection) => connection.call("threads.list", []).catch(() => []) as Promise<Thread[]>,
+    ),
+  );
+  return lists.flat();
+}
+
+let badgeTimer: NodeJS.Timeout | null = null;
+
+/** Coalesces bursts of thread events: each refresh asks every server. */
+function scheduleBadgeRefresh(): void {
+  if (badgeTimer !== null) {
+    return;
+  }
+  badgeTimer = setTimeout(() => {
+    badgeTimer = null;
+    // refreshBadge swallows its own errors.
+    void refreshBadge(listAllThreads);
+  }, 200);
 }
 
 /**
- * React to an event on its way to the renderer.
- *
- * Taps `send` rather than adding a backend hook, because `send` is the single push path and
- * `packages/server/src/` may not import `electron`. Everything the OS surface needs is already
- * flowing through here.
+ * React to a server event on its way to the renderer.
  *
  * Runs before the window check in `send`: a notification matters *most* when there is no
  * window to receive the renderer copy.
  */
-function reactToEvent(channel: string, args: unknown[]): void {
-  if (channel !== IPC_EVENT) {
-    return;
-  }
-  const event = args[0] as SessionEvent | undefined;
-  if (event === undefined) {
-    return;
-  }
-
+function reactToEvent(serverId: string, event: ServerEvent): void {
   if (event.type === "notification") {
-    notifyIfUnfocused(event.notification, mainWindow, focusThread);
+    notifyIfUnfocused(event.notification, mainWindow, (threadId) =>
+      focusThread(serverId, threadId),
+    );
     return;
   }
 
   // Anything that can change what is waiting on the user. Notifications deliberately are
   // not in this list: they announce state, they do not change it.
-  if (backend !== null && (event.type === "thread-updated" || event.type === "threads-sync")) {
-    // Fire-and-forget: `send` is synchronous and must stay that way — the renderer copy
-    // cannot wait on a badge. refreshBadge swallows its own errors.
-    void refreshBadge(backend.handlers);
+  if (event.type === "thread-updated" || event.type === "threads-sync") {
+    scheduleBadgeRefresh();
   }
 }
 
-/**
- * The backend's only push path to the renderer.
- *
- * Injected rather than imported so `packages/server/src/` stays Electron-free. Resolves
- * the window lazily: the backend starts before the window exists (it must, so the
- * window never sees a half-initialised IPC surface).
- */
+/** The only push path to the renderer. Resolves the window lazily: it may not exist yet. */
 function send(channel: string, ...args: unknown[]): void {
-  reactToEvent(channel, args);
   if (mainWindow === null || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
     return;
   }
@@ -263,7 +289,11 @@ async function pickProjectDirectory(): Promise<string | null> {
   return canceled ? null : (filePaths[0] ?? null);
 }
 
-async function pickAttachments() {
+/**
+ * The file picker behind "Attach". The local server shares this disk, so it gets paths; a
+ * remote server cannot read them, so each file is uploaded to it instead.
+ */
+async function pickAttachments(serverId: string): Promise<PromptAttachment[]> {
   const options: OpenDialogOptions = {
     properties: ["openFile", "multiSelections"],
     title: "Attach files",
@@ -271,7 +301,96 @@ async function pickAttachments() {
   const { canceled, filePaths } = mainWindow
     ? await dialog.showOpenDialog(mainWindow, options)
     : await dialog.showOpenDialog(options);
-  return canceled ? [] : filePaths.map((path) => ({ name: basename(path), path }));
+  if (canceled) {
+    return [];
+  }
+  if (serverId === LOCAL_SERVER_ID) {
+    return filePaths.map((path) => ({ name: basename(path), path }));
+  }
+  const server = requireServers().get(serverId);
+  const uploads: PromptAttachment[] = [];
+  for (const path of filePaths) {
+    if ((await stat(path)).size > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`${basename(path)} is larger than 25 MB.`);
+    }
+    const data = (await readFile(path)).toString("base64");
+    // One at a time: each upload is a whole file in one message.
+    // oxlint-disable-next-line no-await-in-loop
+    uploads.push(
+      (await server.call("attachments.upload", [basename(path), data])) as PromptAttachment,
+    );
+  }
+  return uploads;
+}
+
+function requireServers(): ServerRegistry {
+  if (servers === null) {
+    throw new Error("AgentForge is still starting.");
+  }
+  return servers;
+}
+
+function createServers(): ServerRegistry {
+  const userData = app.getPath("userData");
+  const identity = loadOrCreateIdentity(join(userData, "client-identity.json"));
+  let socketPath: string | null = null;
+
+  const registry = new ServerRegistry(
+    userData,
+    identity,
+    () => {
+      if (socketPath === null) {
+        throw new Error("The local server has not started.");
+      }
+      return socketPath;
+    },
+    {
+      onChange: (connection: ServerConnection) => {
+        registry.remember(connection);
+        sendClientEvent({ servers: registry.list(), type: "servers-updated" });
+        scheduleBadgeRefresh();
+      },
+      onEvent: (serverId, event) => {
+        reactToEvent(serverId, event);
+        send(IPC_EVENT, serverId, event);
+      },
+      onPtyData: (serverId, sessionId, data) => send(IPC_PTY_DATA, serverId, sessionId, data),
+      onPtyExit: (serverId, sessionId, code) => send(IPC_PTY_EXIT, serverId, sessionId, code),
+    },
+  );
+
+  localServer = new LocalServer(userData, {
+    onCrash: (reason) => log.error("local server crashed; restarting", reason),
+    onReady: (path) => {
+      socketPath = path;
+      registry.localServer.connect();
+    },
+  });
+  return registry;
+}
+
+function registerRouting(registry: ServerRegistry): void {
+  registerIpc({
+    call: (serverId, method, args) => registry.get(serverId).call(method, args),
+    client: {
+      "attachments.pick": pickAttachments,
+      "dialogs.pickDirectory": pickProjectDirectory,
+      "servers.list": () => registry.list(),
+      "servers.pair": (link: string) => registry.pair(link),
+      "servers.reconnect": (id: string) => registry.get(id).connect(),
+      "servers.remove": (id: string) => {
+        registry.remove(id);
+        sendClientEvent({ servers: registry.list(), type: "servers-updated" });
+      },
+    },
+    pty: {
+      resize: (serverId, sessionId, cols, rows) =>
+        registry.get(serverId).ptyResize(sessionId, cols, rows),
+      subscribe: (serverId, sessionId) => registry.get(serverId).ptySubscribe(sessionId),
+      unsubscribe: (serverId, sessionId) => registry.get(serverId).ptyUnsubscribe(sessionId),
+      write: (serverId, sessionId, data) => registry.get(serverId).ptyWrite(sessionId, data),
+    },
+  });
 }
 
 async function boot(): Promise<void> {
@@ -307,19 +426,16 @@ async function boot(): Promise<void> {
   }
 
   // Step 5
-  backend = await startBackend({
-    dataDir: app.getPath("userData"),
-    pickDirectory: pickProjectDirectory,
-    pickAttachments,
-    send,
-  });
+  servers = createServers();
+  await localServer!.start();
+  servers.connectRemotes();
 
   // Step 6 — before the window exists, so the renderer cannot invoke into a void.
-  registerIpc(backend);
+  registerRouting(servers);
 
-  // Seed the badge before the window opens. `reactToEvent` only refreshes it on state
-  // changes, and threads left unread by a previous session would otherwise show 0.
-  await refreshBadge(backend.handlers);
+  // Seed the badge before the window opens. Events only refresh it on state changes, and
+  // threads left unread by a previous session would otherwise show 0.
+  await refreshBadge(listAllThreads);
 
   // Step 7
   mainWindow = createWindow();
@@ -334,10 +450,9 @@ async function boot(): Promise<void> {
 /**
  * One instance per machine.
  *
- * The backend resumes previously-running agents on start (bootstrap.ts
- * `resumeInterruptedAgents`) and SQLite has a single writer. A second instance
- * would re-resume the same agents — two PTYs per agent — and race the same DB
- * file. Focus the existing window instead.
+ * Each instance starts a server on the same data directory, which has a single SQLite
+ * writer and owns the agents it resumes. A second instance's server would refuse to
+ * start anyway; focus the existing window instead.
  */
 if (!app.requestSingleInstanceLock()) {
   log.info("another instance holds the lock; exiting");
@@ -361,7 +476,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0 && backend !== null) {
+    if (BrowserWindow.getAllWindows().length === 0 && servers !== null) {
       mainWindow = createWindow();
       buildMenu(mainWindow);
       mainWindow.on("closed", () => {

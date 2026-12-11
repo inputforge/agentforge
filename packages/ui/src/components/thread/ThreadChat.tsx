@@ -337,6 +337,7 @@ export function ThreadChat({ threadId, assignment, showDecision = true }: Thread
 
   const handleStop = useCallback(() => api.threads.interrupt(threadId), [threadId]);
   const loadConfig = useCallback(() => api.threads.config(threadId), [threadId]);
+  const pickAttachments = useCallback(() => api.attachments.pickForThread(threadId), [threadId]);
 
   const lastMessageId =
     allMessages.length > 0 ? allMessages[allMessages.length - 1]?.id : undefined;
@@ -456,6 +457,7 @@ export function ThreadChat({ threadId, assignment, showDecision = true }: Thread
           }
           agentType={agentType}
           configSource={threadId}
+          pickAttachments={pickAttachments}
           config={acpState?.config}
           preferredConfig={acpState?.preferredConfig}
           loadConfig={loadConfig}

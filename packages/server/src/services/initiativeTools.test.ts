@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { expect, test, vi } from "vitest";
 
-import type { CreateThreadInput } from "@agentforge/common/ipc";
+import type { CreateThreadInput } from "@agentforge/common/rpc";
 import { closeDb, initDb, projectStmts, taskStmts, threadStmts } from "../db/index.ts";
 import { createAgentforgeTools } from "./agentforgeTools.ts";
 import {

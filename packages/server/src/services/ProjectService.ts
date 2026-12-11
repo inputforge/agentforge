@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 
+import type { ServerEvent } from "@agentforge/common/rpc";
 import type { Project } from "@agentforge/common/types";
 import { integrationStmts, projectStmts, threadStmts } from "../db/index.ts";
 import { logger } from "../lib/logger.ts";
@@ -10,7 +11,7 @@ import { threadSessions } from "./ThreadSessionManager.ts";
 
 const log = logger.child("projects");
 
-type BroadcastFn = (event: object) => void;
+type BroadcastFn = (event: ServerEvent) => void;
 
 export function requireProject(id: string): Project {
   // Renderer input: an absent id would otherwise reach SQLite as an unbindable `undefined`.

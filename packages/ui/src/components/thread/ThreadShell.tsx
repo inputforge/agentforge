@@ -1,32 +1,32 @@
 import { useEffect, useState } from "react";
 
 import { useForgeTerminal } from "../../hooks/useForgeTerminal";
-import { api } from "../../lib/api";
+import { api, type ShellSession } from "../../lib/api";
 
 interface ThreadShellProps {
   threadId: string;
 }
 
 export function ThreadShell({ threadId }: ThreadShellProps) {
-  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [session, setSession] = useState<ShellSession | null>(null);
   const [shellError, setShellError] = useState<Error | null>(null);
-  const { containerRef } = useForgeTerminal(sessionId);
+  const { containerRef } = useForgeTerminal(session);
 
   useEffect(() => {
     let cancelled = false;
-    let createdId: string | null = null;
+    let created: ShellSession | null = null;
 
     api.threads
       .createShell(threadId)
-      .then(({ id }) => {
+      .then((shell) => {
         if (cancelled) {
-          api.shell.kill(id).catch(() => {
+          api.shell.kill(shell).catch(() => {
             /* empty */
           });
           return;
         }
-        createdId = id;
-        setSessionId(id);
+        created = shell;
+        setSession(shell);
       })
       .catch((error: Error) => {
         console.error(error);
@@ -37,8 +37,8 @@ export function ThreadShell({ threadId }: ThreadShellProps) {
 
     return () => {
       cancelled = true;
-      if (createdId) {
-        api.shell.kill(createdId).catch(() => {
+      if (created) {
+        api.shell.kill(created).catch(() => {
           /* empty */
         });
       }

@@ -4,9 +4,10 @@
  * Agents run unattended: permission requests are answered automatically, so they never
  * block on you. That only works if the app can reach you when you are not looking at it.
  *
- * Deliberately not on the IPC contract: `packages/server/src/` must never import `electron`, so the
- * backend keeps broadcasting the same `NotificationPayload` it always has, and main taps the
- * single push path (`main.ts`'s `send`) on the way out. Nothing downstream changed.
+ * Deliberately not on the wire protocol: a server may be on another machine and cannot
+ * reach this desktop's notification centre. It broadcasts a `notification` event like any
+ * other, and main taps every server's events on their way to the renderer
+ * (`main.ts`'s `reactToEvent`).
  */
 
 import { Notification, type BrowserWindow } from "electron";

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { z } from "zod";
 
-import type { CreateThreadInput, MoveToWorktreeOptions } from "@agentforge/common/ipc";
+import type { CreateThreadInput, MoveToWorktreeOptions, ServerEvent } from "@agentforge/common/rpc";
 import type {
   AgentConfigChoice,
   AgentType,
@@ -57,7 +57,7 @@ function validatedConfig(value: unknown): AgentConfigChoice | undefined {
   return value as AgentConfigChoice;
 }
 
-type BroadcastFn = (event: object) => void;
+type BroadcastFn = (event: ServerEvent) => void;
 
 interface Delegation {
   coordinatorId: string;

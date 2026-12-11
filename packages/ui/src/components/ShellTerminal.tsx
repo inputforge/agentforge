@@ -2,7 +2,7 @@ import { X, Terminal, FolderOpen } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useForgeTerminal } from "../hooks/useForgeTerminal";
-import { api } from "../lib/api";
+import { api, type ShellSession } from "../lib/api";
 import { IconButton } from "./layout/IconButton";
 
 interface ShellTerminalProps {
@@ -12,33 +12,32 @@ interface ShellTerminalProps {
 }
 
 export function ShellTerminal({ projectId, onClose }: ShellTerminalProps) {
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [cwd, setCwd] = useState("");
-  const { containerRef } = useForgeTerminal(sessionId);
+  const [session, setSession] = useState<ShellSession | null>(null);
+  const cwd = session?.cwd ?? "";
+  const { containerRef } = useForgeTerminal(session);
 
   useEffect(() => {
     let cancelled = false;
-    let createdId: string | null = null;
+    let created: ShellSession | null = null;
 
     api.shell
       .create(projectId)
-      .then(({ id, cwd: dir }) => {
+      .then((shell) => {
         if (cancelled) {
-          api.shell.kill(id).catch(() => {
+          api.shell.kill(shell).catch(() => {
             /* empty */
           });
           return;
         }
-        createdId = id;
-        setCwd(dir);
-        setSessionId(id);
+        created = shell;
+        setSession(shell);
       })
       .catch(console.error);
 
     return () => {
       cancelled = true;
-      if (createdId) {
-        api.shell.kill(createdId).catch(() => {
+      if (created) {
+        api.shell.kill(created).catch(() => {
           /* empty */
         });
       }

@@ -3,6 +3,7 @@ import type { LucideIcon } from "lucide-react";
 import { useCallback } from "react";
 import type { ReactNode } from "react";
 
+import { LOCAL_SERVER_ID } from "@agentforge/common/ipc";
 import { useAgentExecutables } from "../../hooks/useAgentExecutables";
 import { useStore } from "../../store";
 
@@ -35,7 +36,8 @@ function Step({
 export function Welcome() {
   const addProject = useStore((s) => s.addProject);
   const handleAdd = useCallback(() => void addProject(), [addProject]);
-  const { executables, refresh } = useAgentExecutables();
+  // The first project goes on this machine unless the user paired a server first.
+  const { executables, refresh } = useAgentExecutables(LOCAL_SERVER_ID);
 
   const agents = executables && [
     { name: "Claude Code", ...executables.claude },

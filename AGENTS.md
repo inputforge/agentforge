@@ -22,33 +22,65 @@ npm run dev:electron:clean
 # Frontend only (Vite dev server on :5173)
 npm run dev:frontend
 
-# Type-check all four projects
+# Standalone server bundle (packages/server/out/server.js) for running on another machine:
+#   node packages/server/out/server.js serve [--data-dir DIR] [--listen HOST:PORT]
+#   node packages/server/out/server.js pair --host <address-clients-reach>
+#   node packages/server/out/server.js devices | revoke <id>
+npm run build:server
+
+# Type-check every package
 npm run typecheck
 
 # Backend tests — vitest on Node (see "Runtime" below)
 npm test
 npm run test:watch
 
+# The protocol suite on Electron's Node: its BoringSSL lacks ciphers plain Node has
+npm run test:electron
+
 # Format + lint (oxfmt/oxlint, not prettier/eslint)
 npm run check
 
-# Production build (renderer + main/preload bundles)
+# Production build (renderer, main/preload, and the server bundled beside them)
 npm run build
 
 # Package an unsigned .app for local testing
 npm run package:dir
 ```
 
-Package manager: **npm**. Use `npm install` to add dependencies.
+Package manager: **npm** with workspaces. Add a dependency to the package that uses it:
+`npm install <pkg> -w @agentforge/<name>`.
+
+### Monorepo layout
+
+| Package             | Role                                                                                  |
+| ------------------- | ------------------------------------------------------------------------------------- |
+| `packages/common`   | Domain types, the server RPC contract (`rpc.ts`), the desktop IPC contract (`ipc.ts`) |
+| `packages/protocol` | The wire: Noise handshakes, framing, encrypted channels, pairing, RPC client          |
+| `packages/server`   | `agentforge-server`: projects, threads, agents, git, SQLite                           |
+| `packages/ui`       | The React renderer                                                                    |
+| `packages/desktop`  | Electron main/preload: spawns the local server, routes to every server                |
+
+Packages are source-only: `exports` map `"./*"` to `./src/*.ts`, so imports read
+`@agentforge/common/types`, and esbuild/Vite/vitest consume TypeScript directly.
 
 ## Runtime — read this first
 
-AgentForge is an **Electron app**. There is **no HTTP server and no WebSocket**; the
-renderer talks to the backend over Electron IPC.
+AgentForge is a **client and any number of servers**. There is no HTTP and no WebSocket.
 
-The backend runs **inside Electron's main process**, on Electron's bundled **Node**
-(24.18.0 / ABI 148 for Electron 43). Development scripts also run on Node, and
-esbuild bundles the Electron entrypoints. Two hard consequences:
+- **Server** (`agentforge-server`) owns projects, threads, agents and the database. It
+  listens on a local socket (`<dataDir>/server.sock`, mode 0600; a named pipe on Windows)
+  and, when remote access is on, on TCP. TCP is end-to-end encrypted with Noise (see
+  "Wire protocol").
+- **Desktop** (Electron main) always spawns a local server as a child process
+  (`localServer.ts`: Electron's own Node via `ELECTRON_RUN_AS_NODE`, reporting ready over
+  a Node IPC channel and exiting when it closes), connects to it and to every paired
+  remote server, and routes the renderer's calls by `serverId`.
+- **Renderer** talks only to main, over Electron IPC.
+
+The server runs on **Node** (Electron's bundled 24.18.0 / ABI 148 locally, any Node ≥ 24
+remotely). esbuild bundles both the server and the Electron entrypoints. Two hard
+consequences:
 
 - Backend tests run under **vitest on Node**, the same runtime family we ship.
   `node:sqlite` and node-pty are both runtime dependencies, so do not introduce a
@@ -61,8 +93,9 @@ esbuild bundles the Electron entrypoints. Two hard consequences:
 - **`packages/server` must use Node APIs.** `packages/server/src/tsconfig.json` sets
   `"types": ["node"]` so incompatible runtime globals become compile errors.
 
-`packages/server` must also never import `electron` — main injects `send` and
-`pickDirectory` callbacks into `startBackend()`. That keeps the backend testable and Electron-agnostic.
+`packages/server` must also never import `electron`: it runs headless on machines with
+no display. Anything that needs the desktop (folder pickers, OS notifications, the Dock
+badge, file pickers) lives in `packages/desktop` and is a client method, not a server one.
 
 ## Architecture
 
@@ -131,13 +164,23 @@ packaged app, so it costs dev disk only.
 ### Electron (`packages/desktop/src/`)
 
 - `main.ts` — orchestration only. Order is load-bearing: `app.setName` → register the
-  `app://` scheme as privileged → `resolveUserPath()` → `whenReady` →
-  `startBackend({dataDir: userData})` → `registerIpc()` → create window. `before-quit` awaits
-  `backend.shutdown()` so agents/PTYs are not orphaned. Holds a single-instance lock
-  (a second instance would double-resume agents and race single-writer SQLite).
+  `app://` scheme as privileged → `resolveUserPath()` → `whenReady` → start the local
+  server and the `ServerRegistry` → `registerIpc()` → create window. `before-quit` stops
+  every connection and then the local server, so agents/PTYs are not orphaned. Holds a
+  single-instance lock (a second instance would double-resume agents and race
+  single-writer SQLite). It also taps every server's events for OS notifications and the
+  Dock badge (`osNotifications.ts`, `badge.ts`).
+- `localServer.ts` — spawns `out/server.js serve --data-dir <userData>` and restarts it
+  with backoff if it crashes.
+- `serverConnection.ts` — one connection to one server: reconnect with backoff (capped at
+  30s), heartbeat for remotes, PTY subscriptions re-established after a reconnect.
+- `serverRegistry.ts` — the local server plus remotes remembered in
+  `userData/servers.json` (address and pinned public key). `pair(link)` runs the pairing
+  handshake and stores the server. The client's own key is `userData/client-identity.json`.
 - `preload.ts` — exposes exactly one object via `contextBridge` (`AgentForgeBridge`).
   No raw `ipcRenderer`, no Node.
-- `registerIpc.ts` / `ipcEnvelope.ts` — IPC dispatch and the main↔preload wire format.
+- `registerIpc.ts` / `ipcEnvelope.ts` — IPC dispatch (server calls carry a `serverId`;
+  client calls are handled in main) and the main↔preload wire format.
   Handlers throw normally; main catches and returns `{ok:false,error}`; preload rethrows
   a clean `Error`. This exists because Electron otherwise mangles rejections into
   `Error invoking remote method 'af:invoke': ...`, and the UI renders `.message` raw.
@@ -165,20 +208,32 @@ origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. 
 
 ### Backend (`packages/server/src/`)
 
-- `bootstrap.ts` — `startBackend({dataDir, send, pickDirectory})` → `{handlers, pty, shutdown}`.
+- `main.ts` — the `agentforge-server` CLI: `serve`, `pair`, `devices`, `revoke`. With a
+  Node IPC channel (spawned by desktop) it reports ready over it and exits on disconnect.
+- `server.ts` — `startServer({dataDir, version})`: loads the identity, starts the backend,
+  and opens the local listener and, if enabled, the remote one. Changing remote access
+  opens the new listener before closing the old one, then disconnects paired devices.
+- `bootstrap.ts` — `startBackend({dataDir, server})` → `{handlers, shutdown}`.
   Runs the startup sequence (`initDb(dataDir)` → watch every project's refs → mark turns
-  that were running at quit as interrupted, and watch live worktrees). This is the only seam Electron main depends on. Boot never asks for a
-  repo: projects are added from the UI (`projects.pickDirectory` → `projects.add`).
-- `ipc/handlers.ts` — implements `IpcHandlers` from the contract. Plain functions; no HTTP.
-- `ipc/broadcast.ts` — `broadcastNotification()` plus the per-session PTY scrollback ring
-  (600 chunks) so a late-attaching terminal replays history.
+  that were running at quit as interrupted, and watch live worktrees). Boot never asks
+  for a repo: projects are added from the UI (a folder picker on the desktop for the
+  local server, the `fs.listDirectory` browser for a remote one → `projects.add`).
+- `api/handlers.ts` — implements `ServerHandlers` from the contract. Plain functions.
+- `api/hub.ts` — `ConnectionHub`: every connected client, local or remote. Validates
+  method names, replies, broadcasts events, and drops a device's connections on revoke.
+- `api/broadcast.ts` — `broadcastNotification()` plus the per-session PTY scrollback ring
+  (600 chunks, kept from spawn) so a late-attaching terminal replays history.
+- `services/DeviceService.ts` — paired devices and one-time pairing tokens (10 minutes,
+  single use, redeemed in a transaction).
+- `services/attachmentStore.ts` — files a remote client uploads (`attachments.upload`),
+  since the server cannot read paths on the client's disk. Pruned after 7 days.
 - `db/database.ts` — SQLite via **`node:sqlite`**. `initDb(dataDir)` is explicit and lazy:
   there must be **no filesystem or DB side effect at import time** (a packaged app's cwd is
   `/`, so an import-time `mkdirSync` would EACCES before any code could intervene). One
   app-scoped DB at `<userData>/agentforge.db` holds every project. Tables: `projects`,
   `threads` (`project_id`; `chat_state` holds the serialised conversation), `tasks`
   (`thread_id`), `diff_comments` (`thread_id`), `integration_configs` (`scope`: `''` global
-  or a project id), `_migrations`. Everything cascades from `projects`.
+  or a project id), `paired_devices`, `pairing_tokens`, `_migrations`. Project data cascades from `projects`.
   - `node:sqlite` has **no** `db.query()` and **no** `db.transaction()` helpers.
     A module-level statement cache provides `q()` (a naive prepare-per-call is measurably
     slower), and `migrator.ts` hand-rolls BEGIN/COMMIT/ROLLBACK. Named params bind
@@ -228,8 +283,12 @@ origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. 
   adopts, so moving a panel between splits never remounts it (the shell would lose its PTY). Each pane owns its top edge through `layout/PaneBar` (an `.app-drag`
   window drag region); there is no window-wide header. `selectProject` clears
   `activeThreadId`, and `closeThread` returns to the selection's overview.
-- `lib/api.ts` — typed wrappers over `invoke(...)`. Keeps the same call signatures the
-  old REST client had, so components are transport-agnostic.
+- `lib/api.ts` — typed wrappers over the bridge. Calls about a project, thread or task
+  find their server through the store (`setServerResolver`); calls with no such anchor
+  (`projects.list`, `server.*`, `devices.*`, global integrations) take a `serverId`.
+  The store keeps per-server maps (`projectsByServer`, `threadsByServer`,
+  `serverOfProject`) and flattened `projects`/`threads` for the rest of the UI. The
+  sidebar groups projects by server once there is more than one.
 - `hooks/useSessionSocket.tsx` — subscribes to `SessionEvent`s and patches the store.
   Despite the name there is no socket; IPC has no connection to lose and nothing reconnects.
 - `hooks/useForgeTerminal.ts` — xterm ↔ `bridge.pty.*`. Takes a bare session id.
@@ -238,15 +297,18 @@ origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. 
 ### Shared (`packages/common/src/`)
 
 - `types.ts` — single source of truth for domain types shared by both sides.
-- `ipc.ts` — **the IPC contract**: channel names, `SessionEvent`, `IpcMethods`,
-  `IPC_METHOD_NAMES`, and `AgentForgeBridge`. Adding a backend capability means adding it
-  here first; `IpcHandlers` conformance is compiler-enforced.
+- `rpc.ts` — **the server contract**: `ServerMethods`, `SERVER_METHOD_NAMES`,
+  `ServerEvent`. Adding a server capability means adding it here first; `ServerHandlers`
+  conformance is compiler-enforced.
+- `ipc.ts` — **the desktop contract**: Electron channel names, `ClientMethods` (what main
+  itself answers: `servers.*`, dialogs, attachment pickers), `ClientEvent`, and
+  `AgentForgeBridge`.
 
 ### TypeScript project references
 
-Four `tsconfig.json` files (`packages/common`, `packages/ui`, `packages/server`, `packages/desktop`)
-linked via project references from the root. `npm run typecheck` checks all four.
-Backend and electron use `"types": ["node"]`.
+One `tsconfig.json` per package, linked via project references from the root.
+`npm run typecheck` checks them all. Node packages extend `tsconfig.node.json`
+(`"types": ["node"]`).
 
 ## Code conventions
 
@@ -260,35 +322,59 @@ Backend and electron use `"types": ["node"]`.
   `database.ts`, `registry.ts`).
 - No stubs; hard cutover; no backward compat.
 
-## IPC protocol
+## IPC protocol (renderer ↔ main)
 
 Contract: `packages/common/src/ipc.ts`. The renderer reaches it only through the preload bridge
 (`window.agentforge`).
 
-| Channel              | Direction     | Payload                                                  |
-| -------------------- | ------------- | -------------------------------------------------------- |
-| `af:invoke`          | renderer→main | `[IpcMethod, unknown[]]`; replies with a result envelope |
-| `af:event`           | main→renderer | `SessionEvent`                                           |
-| `af:pty:data`        | main→renderer | `[sessionId, string]`                                    |
-| `af:pty:exit`        | main→renderer | `[sessionId, exitCode]`                                  |
-| `af:pty:write`       | renderer→main | `[sessionId, string]`                                    |
-| `af:pty:resize`      | renderer→main | `[sessionId, cols, rows]`                                |
-| `af:pty:subscribe`   | renderer→main | `[sessionId]` — replays scrollback, then streams         |
-| `af:pty:unsubscribe` | renderer→main | `[sessionId]`                                            |
+| Channel              | Direction     | Payload                                                         |
+| -------------------- | ------------- | --------------------------------------------------------------- |
+| `af:invoke`          | renderer→main | `[serverId, ServerMethod, unknown[]]`; replies with an envelope |
+| `af:client`          | renderer→main | `[ClientMethod, unknown[]]`; replies with an envelope           |
+| `af:event`           | main→renderer | `[serverId, ServerEvent]`                                       |
+| `af:client-event`    | main→renderer | `ClientEvent` (`servers-updated`, `focus-thread`)               |
+| `af:pty:data`        | main→renderer | `[serverId, sessionId, string]`                                 |
+| `af:pty:exit`        | main→renderer | `[serverId, sessionId, exitCode]`                               |
+| `af:pty:write`       | renderer→main | `[serverId, sessionId, string]`                                 |
+| `af:pty:resize`      | renderer→main | `[serverId, sessionId, cols, rows]`                             |
+| `af:pty:subscribe`   | renderer→main | `[serverId, sessionId]` — replays scrollback, then streams      |
+| `af:pty:unsubscribe` | renderer→main | `[serverId, sessionId]`                                         |
 
-`SessionEvent` types: `thread-updated`, `threads-sync`, `tasks-updated`, `chat-updated`,
+`ServerEvent` types: `thread-updated`, `threads-sync`, `tasks-updated`, `chat-updated`,
 `diff-updated`, `notification`, `projects-updated`, `branch-updated`, `branches-updated`,
-`focus-thread`.
+`devices-updated`, `server-updated`.
+
+## Wire protocol (client ↔ server)
+
+`packages/protocol`. Messages are JSON (`messages.ts`: `call`/`reply`/`event`/`pty.*`/
+`ping`/`pong`), framed by length.
+
+- **Local socket**: plain channel, 4-byte frames. The socket's 0600 mode is the access
+  control.
+- **TCP**: Noise on node:crypto (X25519, AES-256-GCM, SHA-256; Electron's BoringSSL has no ChaCha20-Poly1305), 2-byte frames,
+  messages chunked up to 64 MiB. The first byte picks the mode, and the mode (plus the
+  token id when pairing) is bound into the handshake prologue.
+  - **Connect**: `Noise_IK` — the client already knows the server's static key, and the
+    server admits only keys in `paired_devices`.
+  - **Pair**: `Noise_XXpsk3` with the secret from a pairing link
+    (`agentforge://pair?host&port&key&token`) as the PSK; the client checks the server
+    key against the one in the link, and the server confirms with an encrypted ack
+    before the client stores anything.
+
+Identities are X25519 key pairs (`identity.json`, mode 0600); a fingerprint is base32 of
+the first 10 bytes of the key's SHA-256. `noise.test.ts` checks the handshakes against the
+cacophony vectors.
 
 ## Key env vars
 
-| Var                      | Default     | Purpose                                                        |
-| ------------------------ | ----------- | -------------------------------------------------------------- |
-| `AGENTFORGE_DEV`         | unset       | Load the renderer from the Vite dev server instead of `app://` |
-| `CLAUDE_CODE_EXECUTABLE` | PATH lookup | Override the path to the `claude` binary                       |
-| `CODEX_ACP_PATH`         | PATH lookup | Override the path to the `codex-acp` binary                    |
-| `LOG_LEVEL`              | `info`      | Backend log level                                              |
-| `LOG_FORMAT`             | pretty      | Set to `json` for structured logs                              |
+| Var                      | Default                | Purpose                                                        |
+| ------------------------ | ---------------------- | -------------------------------------------------------------- |
+| `AGENTFORGE_DEV`         | unset                  | Load the renderer from the Vite dev server instead of `app://` |
+| `CLAUDE_CODE_EXECUTABLE` | PATH lookup            | Override the path to the `claude` binary                       |
+| `CODEX_ACP_PATH`         | PATH lookup            | Override the path to the `codex-acp` binary                    |
+| `LOG_LEVEL`              | `info`                 | Backend log level                                              |
+| `LOG_FORMAT`             | pretty                 | Set to `json` for structured logs                              |
+| `AGENTFORGE_DATA_DIR`    | `~/.agentforge-server` | Standalone server's data directory (desktop passes `userData`) |
 
 ## Known gaps
 

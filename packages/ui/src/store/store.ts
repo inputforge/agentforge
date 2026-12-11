@@ -1,6 +1,8 @@
 import { create } from "zustand";
 
-import { api } from "../lib/api";
+import { LOCAL_SERVER_ID, type ServerEntry } from "@agentforge/common/ipc";
+import type { PairedDevice, ServerInfo } from "@agentforge/common/rpc";
+import { api, setServerResolver } from "../lib/api";
 import {
   applyTheme,
   loadAppearancePreference,
@@ -67,6 +69,33 @@ export interface NewThreadPreset {
   planMode?: boolean;
 }
 
+interface ServerThreads {
+  threads: Thread[];
+  archived: Thread[];
+}
+
+/** Every server's items in one list, in server order: local first, then as paired. */
+function flatten<T>(servers: ServerEntry[], byServer: Record<string, T[]>): T[] {
+  return servers.flatMap((server) => byServer[server.id] ?? []);
+}
+
+function flattenThreads(servers: ServerEntry[], byServer: Record<string, ServerThreads>) {
+  return {
+    archivedThreads: servers.flatMap((server) => byServer[server.id]?.archived ?? []),
+    threads: servers.flatMap((server) => byServer[server.id]?.threads ?? []),
+  };
+}
+
+function serverOf(byServer: Record<string, Project[]>): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const [serverId, projects] of Object.entries(byServer)) {
+    for (const project of projects) {
+      map[project.id] = serverId;
+    }
+  }
+  return map;
+}
+
 function groupTasks(tasks: Task[]): Record<string, Task[]> {
   const byThread: Record<string, Task[]> = {};
   for (const task of tasks) {
@@ -76,6 +105,18 @@ function groupTasks(tasks: Task[]): Record<string, Task[]> {
 }
 
 interface AppState {
+  /** Every server the app knows, with its connection status. */
+  servers: ServerEntry[];
+  /** Each server's projects, as it last reported them. */
+  projectsByServer: Record<string, Project[]>;
+  /** Which server each project lives on: how calls about it are routed. */
+  serverOfProject: Record<string, string>;
+  threadsByServer: Record<string, ServerThreads>;
+  /** What each server said about itself, once asked (settings) or told (events). */
+  serverInfo: Partial<Record<string, ServerInfo>>;
+  /** Each server's paired devices, once listed. */
+  devicesByServer: Partial<Record<string, PairedDevice[]>>;
+  /** Every server's projects, flattened in server order. */
   projects: Project[];
   /** Whether `projects` has been loaded once — distinguishes "none yet" from "none at all". */
   projectsLoaded: boolean;
@@ -90,6 +131,7 @@ interface AppState {
   /** The document filling the content pane, in the selected project. */
   activeDocId: string | null;
 
+  /** Every server's live threads, flattened. */
   threads: Thread[];
   archivedThreads: Thread[];
   initiativeActivityVersions: Record<string, number>;
@@ -108,6 +150,8 @@ interface AppState {
   newThreadPreset: NewThreadPreset | null;
   isSettingsOpen: boolean;
   isArchiveOpen: boolean;
+  /** The add-project dialog, for when the project could go on more than one server. */
+  isAddProjectOpen: boolean;
   /** The project whose repo the shell overlay runs in; null when closed. */
   shellProjectId: string | null;
   theme: ThemeId;
@@ -116,11 +160,21 @@ interface AppState {
   scheme: Scheme;
 
   fetchAll: () => Promise<void>;
-  fetchProjects: () => Promise<void>;
-  setProjects: (projects: Project[]) => void;
+  /** Loads one server's projects, threads and tasks, after it (re)connects. */
+  fetchServer: (serverId: string) => Promise<void>;
+  setServers: (servers: ServerEntry[]) => void;
+  setProjects: (serverId: string, projects: Project[]) => void;
+  setServerInfo: (serverId: string, info: ServerInfo) => void;
+  setDevices: (serverId: string, devices: PairedDevice[]) => void;
   selectProject: (id: string | null) => void;
-  /** Folder picker → register the repo → select it. No-op if the picker is cancelled. */
+  /**
+   * Starts adding a project: straight to the OS folder picker when the local server is the
+   * only one, otherwise the dialog that also chooses the server.
+   */
   addProject: () => Promise<void>;
+  /** Register the repo at `path` on `serverId` and select it. */
+  addProjectAt: (serverId: string, path: string) => Promise<void>;
+  closeAddProject: () => void;
   removeProject: (id: string) => Promise<void>;
   fetchBranches: (projectId: string) => Promise<void>;
   setDocDraft: (id: string, draft: DocDraft | null) => void;
@@ -131,8 +185,9 @@ interface AppState {
   /** Creates an untitled document in `projectId` and opens it for editing. */
   createDoc: (projectId: string) => Promise<void>;
 
-  setThreads: (threads: Thread[], archivedThreads: Thread[]) => void;
-  upsertThread: (thread: Thread) => void;
+  setThreads: (serverId: string, threads: Thread[], archivedThreads: Thread[]) => void;
+  /** `serverId` defaults to the server of the thread's project. */
+  upsertThread: (thread: Thread, serverId?: string) => void;
   refreshInitiativeActivity: (coordinatorId: string) => void;
   setThreadTasks: (threadId: string, tasks: Task[]) => void;
   setChat: (threadId: string, state: ThreadChatState) => void;
@@ -212,6 +267,7 @@ export const useStore = create<AppState>((set, get) => {
     activeThreadId: null,
     appearance: initialAppearance.appearance,
     archivedThreads: [],
+    isAddProjectOpen: false,
     initiativeActivityVersions: {},
     branchesByProject: {},
     chats: {},
@@ -225,40 +281,89 @@ export const useStore = create<AppState>((set, get) => {
     newThreadPreset: null,
     notifications: [],
     projects: [],
+    projectsByServer: {},
     projectsLoaded: false,
     scheme: resolveScheme(initialAppearance.appearance),
     selectedProjectId: loadSelectedProjectId(),
+    devicesByServer: {},
+    serverInfo: {},
+    serverOfProject: {},
+    servers: [],
     shellProjectId: null,
     tasksByThread: {},
     theme: initialAppearance.theme,
     threads: [],
+    threadsByServer: {},
     threadsLoaded: false,
 
     fetchAll: async () => {
-      await get().fetchProjects();
       try {
-        const [threads, archivedThreads, tasks] = await Promise.all([
-          api.threads.list(),
-          api.threads.listArchived(),
-          api.tasks.list(),
+        get().setServers(await api.servers.list());
+      } catch (error) {
+        fail("Failed to list servers")(error);
+      }
+      // setServers fetched the connected ones; only waiting on them is left.
+      await Promise.all(pendingFetches.values());
+      set({ projectsLoaded: true, threadsLoaded: true });
+    },
+
+    fetchServer: async (serverId) => {
+      const name = get().servers.find((server) => server.id === serverId)?.name ?? "a server";
+      try {
+        const [projects, threads, archived, tasks] = await Promise.all([
+          api.projects.list(serverId),
+          api.threads.list(serverId),
+          api.threads.listArchived(serverId),
+          api.tasks.list(serverId),
         ]);
-        set({ archivedThreads, tasksByThread: groupTasks(tasks), threads });
+        get().setProjects(serverId, projects);
+        get().setThreads(serverId, threads, archived);
+        set((s) => ({ tasksByThread: { ...s.tasksByThread, ...groupTasks(tasks) } }));
       } catch (error) {
-        fail("Failed to load threads")(error);
-      } finally {
-        set({ threadsLoaded: true });
+        fail(`Failed to load ${name}`)(error);
       }
     },
 
-    fetchProjects: async () => {
-      try {
-        get().setProjects(await api.projects.list());
-      } catch (error) {
-        fail("Failed to load projects")(error);
+    setServers: (servers) => {
+      const previous = new Map(get().servers.map((server) => [server.id, server]));
+      const kept = new Set(servers.map((server) => server.id));
+      set((s) => {
+        // A removed server takes its projects and threads with it.
+        const projectsByServer = Object.fromEntries(
+          Object.entries(s.projectsByServer).filter(([id]) => kept.has(id)),
+        );
+        const threadsByServer = Object.fromEntries(
+          Object.entries(s.threadsByServer).filter(([id]) => kept.has(id)),
+        );
+        return {
+          projects: flatten(servers, projectsByServer),
+          projectsByServer,
+          serverOfProject: serverOf(projectsByServer),
+          servers,
+          threadsByServer,
+          ...flattenThreads(servers, threadsByServer),
+        };
+      });
+      // A server that just came (back) up may have changed while it was out of reach.
+      for (const server of servers) {
+        if (server.status === "connected" && previous.get(server.id)?.status !== "connected") {
+          const fetch = get()
+            .fetchServer(server.id)
+            .finally(() => pendingFetches.delete(server.id));
+          pendingFetches.set(server.id, fetch);
+        }
       }
     },
 
-    setProjects: (projects) => {
+    setServerInfo: (serverId, info) =>
+      set((s) => ({ serverInfo: { ...s.serverInfo, [serverId]: info } })),
+
+    setDevices: (serverId, devices) =>
+      set((s) => ({ devicesByServer: { ...s.devicesByServer, [serverId]: devices } })),
+
+    setProjects: (serverId, serverProjects) => {
+      const byServer = { ...get().projectsByServer, [serverId]: serverProjects };
+      const projects = flatten(get().servers, byServer);
       const { selectedProjectId, branchesByProject, fetchBranches } = get();
       // A remembered or just-removed selection that no longer exists falls back to "All".
       const stillSelected =
@@ -273,10 +378,12 @@ export const useStore = create<AppState>((set, get) => {
           ),
         ),
         projects,
+        projectsByServer: byServer,
         projectsLoaded: true,
         selectedProjectId: stillSelected ? selectedProjectId : null,
+        serverOfProject: serverOf(byServer),
       });
-      for (const project of projects) {
+      for (const project of serverProjects) {
         if (!branchesByProject[project.id]) {
           void fetchBranches(project.id);
         }
@@ -348,24 +455,38 @@ export const useStore = create<AppState>((set, get) => {
     },
 
     addProject: async () => {
+      const { servers } = get();
+      if (servers.length > 1 || servers[0]?.id !== LOCAL_SERVER_ID) {
+        set({ isAddProjectOpen: true });
+        return;
+      }
       try {
-        const path = await api.projects.pickDirectory();
-        if (path === null) {
-          return;
+        const path = await api.dialogs.pickDirectory();
+        if (path !== null) {
+          await get().addProjectAt(LOCAL_SERVER_ID, path);
         }
-        const project = await api.projects.add(path);
+      } catch (error) {
+        fail("Add project failed")(error);
+      }
+    },
+
+    addProjectAt: async (serverId, path) => {
+      try {
+        const project = await api.projects.add(serverId, path);
         // projects-updated carries the canonical list; this covers the reply landing first.
-        set((s) => ({
-          projects: s.projects.some((p) => p.id === project.id)
-            ? s.projects
-            : [...s.projects, project],
-        }));
+        const current = get().projectsByServer[serverId] ?? [];
+        if (!current.some((p) => p.id === project.id)) {
+          get().setProjects(serverId, [...current, project]);
+        }
+        set({ isAddProjectOpen: false });
         get().selectProject(project.id);
         void get().fetchBranches(project.id);
       } catch (error) {
         fail("Add project failed")(error);
       }
     },
+
+    closeAddProject: () => set({ isAddProjectOpen: false }),
 
     removeProject: async (id) => {
       const { shellProjectId, activeThreadId, threads } = get();
@@ -375,9 +496,23 @@ export const useStore = create<AppState>((set, get) => {
       if (threads.find((t) => t.id === activeThreadId)?.projectId === id) {
         get().closeThread();
       }
+      const serverId = get().serverOfProject[id];
       try {
         await api.projects.remove(id);
-        set((s) => ({ archivedThreads: s.archivedThreads.filter((t) => t.projectId !== id) }));
+        set((s) => {
+          const current = s.threadsByServer[serverId];
+          if (!current) {
+            return s;
+          }
+          const threadsByServer = {
+            ...s.threadsByServer,
+            [serverId]: {
+              ...current,
+              archived: current.archived.filter((t) => t.projectId !== id),
+            },
+          };
+          return { threadsByServer, ...flattenThreads(s.servers, threadsByServer) };
+        });
       } catch (error) {
         fail("Remove project failed")(error);
       }
@@ -395,32 +530,43 @@ export const useStore = create<AppState>((set, get) => {
       }
     },
 
-    setThreads: (threads, archivedThreads) =>
+    setThreads: (serverId, serverThreads, archived) =>
       set((s) => {
-        const live = new Set(threads.map((t) => t.id));
+        const threadsByServer = {
+          ...s.threadsByServer,
+          [serverId]: { archived, threads: serverThreads },
+        };
+        const flat = flattenThreads(s.servers, threadsByServer);
+        const live = new Set(flat.threads.map((t) => t.id));
         const tasksByThread = Object.fromEntries(
           Object.entries(s.tasksByThread).filter(([threadId]) => live.has(threadId)),
         );
         const closeThread = s.activeThreadId !== null && !live.has(s.activeThreadId);
         return {
           activeThreadId: closeThread ? null : s.activeThreadId,
-          archivedThreads,
           tasksByThread,
-          threads,
+          threadsByServer,
+          ...flat,
         };
       }),
 
-    upsertThread: (thread) =>
+    upsertThread: (thread, serverId) =>
       set((s) => {
-        if (thread.archivedAt !== null) {
-          return { threads: s.threads.filter((t) => t.id !== thread.id) };
+        const owner = serverId ?? s.serverOfProject[thread.projectId];
+        if (owner === undefined) {
+          return s;
         }
-        const exists = s.threads.some((t) => t.id === thread.id);
-        return {
-          threads: exists
-            ? s.threads.map((t) => (t.id === thread.id ? thread : t))
-            : [thread, ...s.threads],
-        };
+        const current = s.threadsByServer[owner] ?? { archived: [], threads: [] };
+        let threads: Thread[];
+        if (thread.archivedAt !== null) {
+          threads = current.threads.filter((t) => t.id !== thread.id);
+        } else if (current.threads.some((t) => t.id === thread.id)) {
+          threads = current.threads.map((t) => (t.id === thread.id ? thread : t));
+        } else {
+          threads = [thread, ...current.threads];
+        }
+        const threadsByServer = { ...s.threadsByServer, [owner]: { ...current, threads } };
+        return { threadsByServer, ...flattenThreads(s.servers, threadsByServer) };
       }),
 
     setThreadTasks: (threadId, tasks) =>
@@ -527,8 +673,12 @@ export const useStore = create<AppState>((set, get) => {
 
     unarchiveThread: async (threadId) => {
       try {
+        const serverId =
+          get().serverOfProject[
+            get().archivedThreads.find((t) => t.id === threadId)?.projectId ?? ""
+          ];
         await api.threads.unarchive(threadId);
-        const tasks = await api.tasks.list();
+        const tasks = serverId ? await api.tasks.list(serverId) : [];
         get().setThreadTasks(
           threadId,
           tasks.filter((t) => t.threadId === threadId),
@@ -605,6 +755,44 @@ export const useStore = create<AppState>((set, get) => {
     },
   };
 });
+
+/** In-flight server loads, so `fetchAll` can wait for the first round. */
+const pendingFetches = new Map<string, Promise<void>>();
+
+function requireServer(serverId: string | undefined, what: string): string {
+  if (serverId === undefined) {
+    throw new Error(`Unknown ${what}; its server may have been removed.`);
+  }
+  return serverId;
+}
+
+setServerResolver({
+  project: (projectId) => requireServer(useStore.getState().serverOfProject[projectId], "project"),
+  task: (taskId) => {
+    const state = useStore.getState();
+    const task = Object.values(state.tasksByThread)
+      .flat()
+      .find((t) => t.id === taskId);
+    return requireServer(
+      task && state.serverOfProject[findThread(state, task.threadId)?.projectId ?? ""],
+      "task",
+    );
+  },
+  thread: (threadId) => {
+    const state = useStore.getState();
+    return requireServer(
+      state.serverOfProject[findThread(state, threadId)?.projectId ?? ""],
+      "thread",
+    );
+  },
+});
+
+function findThread(state: AppState, threadId: string): Thread | undefined {
+  return (
+    state.threads.find((t) => t.id === threadId) ??
+    state.archivedThreads.find((t) => t.id === threadId)
+  );
+}
 
 /** The selected project, or null on Home. */
 export const selectSelectedProject = (s: AppState): Project | null =>

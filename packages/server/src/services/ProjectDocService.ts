@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 
 import { z } from "zod";
 
-import type { SessionEvent } from "@agentforge/common/ipc";
+import type { ServerEvent } from "@agentforge/common/rpc";
 import type { ProjectDoc } from "@agentforge/common/types";
 import { projectDocStmts } from "../db/index.ts";
-import { broadcastNotification } from "../ipc/broadcast.ts";
+import { broadcastNotification } from "../api/broadcast.ts";
 import { requireProject } from "./ProjectService.ts";
 
 export const docInputSchema = z.object({
@@ -30,7 +30,7 @@ function publish(doc: ProjectDoc): ProjectDoc {
     throw new Error("Document changed. Read the latest revision and reapply your edits.");
   }
   const { markdown: _markdown, ...summary } = doc;
-  broadcastNotification({ doc: summary, type: "doc-updated" } satisfies SessionEvent);
+  broadcastNotification({ doc: summary, type: "doc-updated" } satisfies ServerEvent);
   return doc;
 }
 

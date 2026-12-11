@@ -1,15 +1,18 @@
 import { SiGithub, SiLinear } from "@icons-pack/react-simple-icons";
 import { clsx } from "clsx";
-import { ArrowLeft, Bot, FolderGit2, Palette, Plus } from "lucide-react";
+import { ArrowLeft, Bot, FolderGit2, Network, Palette, Plus, Server } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
+import { LOCAL_SERVER_ID } from "@agentforge/common/ipc";
 import { useStore } from "../../store";
 import { Select } from "../ui/Select";
 import { AgentSettings } from "./AgentSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { IntegrationSettings } from "./IntegrationSettings";
 import { ProjectSettings } from "./ProjectSettings";
+import { ServerSettings } from "./ServerSettings";
+import { ServersSettings } from "./ServersSettings";
 
 const groups = [
   {
@@ -17,9 +20,17 @@ const groups = [
     scope: "app",
     sections: [
       { id: "app-appearance", label: "Appearance", icon: Palette },
-      { id: "app-agents", label: "Agents", icon: Bot },
-      { id: "app-github", label: "GitHub", icon: SiGithub, provider: "github" },
-      { id: "app-linear", label: "Linear", icon: SiLinear, provider: "linear" },
+      { id: "app-servers", label: "Servers", icon: Network },
+    ],
+  },
+  {
+    name: "Server settings",
+    scope: "server",
+    sections: [
+      { id: "server-general", label: "General", icon: Server },
+      { id: "server-agents", label: "Agents", icon: Bot },
+      { id: "server-github", label: "GitHub", icon: SiGithub, provider: "github" },
+      { id: "server-linear", label: "Linear", icon: SiLinear, provider: "linear" },
     ],
   },
   {
@@ -37,17 +48,24 @@ type Section = (typeof groups)[number]["sections"][number];
 
 export function SettingsPage({ onClose }: { onClose: () => void }) {
   const projects = useStore((s) => s.projects);
+  const servers = useStore((s) => s.servers);
+  const serverOfProject = useStore((s) => s.serverOfProject);
   const projectsLoaded = useStore((s) => s.projectsLoaded);
   const selectedProjectId = useStore((s) => s.selectedProjectId);
   const addProject = useStore((s) => s.addProject);
   const [selection, setSelection] = useState<Section>(
-    selectedProjectId ? groups[1].sections[0] : groups[0].sections[0],
+    selectedProjectId ? groups[2].sections[0] : groups[0].sections[0],
   );
+  const [serverId, setServerId] = useState(
+    (selectedProjectId && serverOfProject[selectedProjectId]) || LOCAL_SERVER_ID,
+  );
+  const server = servers.find((item) => item.id === serverId) ?? servers[0];
   const [projectId, setProjectId] = useState(selectedProjectId);
   const [addingProject, setAddingProject] = useState(false);
   const project = projects.find((item) => item.id === projectId) ?? projects[0];
   const projectScope = selection.id.startsWith("project-");
-  const group = projectScope ? groups[1] : groups[0];
+  const serverScope = selection.id.startsWith("server-");
+  const group = projectScope ? groups[2] : serverScope ? groups[1] : groups[0];
 
   const heading = useRef<HTMLHeadingElement>(null);
   const content = useRef<HTMLElement>(null);
@@ -142,6 +160,21 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                 {selection.label}
               </h1>
             </div>
+            {serverScope && server && servers.length > 1 && (
+              <label className="flex max-w-full flex-col gap-1 text-sm text-fg-muted">
+                Server
+                <Select
+                  className="w-56 max-w-full"
+                  value={server.id}
+                  options={servers.map((item) => ({
+                    label: item.name,
+                    title: item.address ?? "This computer",
+                    value: item.id,
+                  }))}
+                  onChange={setServerId}
+                />
+              </label>
+            )}
             {projectScope && project && (
               <label className="flex max-w-full flex-col gap-1 text-sm text-fg-muted">
                 Project
@@ -180,15 +213,29 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
             </div>
           ) : selection.id === "app-appearance" ? (
             <AppearanceSettings />
-          ) : selection.id === "app-agents" ? (
-            <AgentSettings />
+          ) : selection.id === "app-servers" ? (
+            <ServersSettings />
+          ) : !projectScope && !server ? null : selection.id === "server-general" ? (
+            <ServerSettings key={server.id} server={server} />
+          ) : selection.id === "server-agents" ? (
+            <AgentSettings key={server.id} serverId={server.id} />
           ) : selection.id === "project-general" ? (
             project && <ProjectSettings key={project.id} project={project} />
+          ) : projectScope ? (
+            project && (
+              <IntegrationSettings
+                key={JSON.stringify([selection.id, project.id])}
+                provider={selection.provider}
+                serverId={serverOfProject[project.id] ?? LOCAL_SERVER_ID}
+                projectId={project.id}
+              />
+            )
           ) : (
             <IntegrationSettings
-              key={JSON.stringify([selection.id, projectScope ? project?.id : null])}
+              key={JSON.stringify([selection.id, server.id])}
               provider={selection.provider}
-              projectId={projectScope ? (project?.id ?? null) : null}
+              serverId={server.id}
+              projectId={null}
             />
           )}
         </div>

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { IssueImport, Task, TaskSource, TaskStatus } from "@agentforge/common/types";
 import { taskStmts, threadStmts } from "../db/index.ts";
-import { broadcastNotification } from "../ipc/broadcast.ts";
+import { broadcastNotification } from "../api/broadcast.ts";
 
 export const TASK_STATUSES: readonly TaskStatus[] = ["todo", "in_progress", "done"];
 

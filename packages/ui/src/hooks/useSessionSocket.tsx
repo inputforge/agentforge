@@ -1,19 +1,34 @@
 import { useEffect } from "react";
 import type { ReactNode } from "react";
 
-import { BRIDGE_KEY } from "@agentforge/common/ipc";
-import type { SessionEvent } from "@agentforge/common/ipc";
+import { BRIDGE_KEY, type ClientEvent } from "@agentforge/common/ipc";
+import type { ServerEvent } from "@agentforge/common/rpc";
 import { api } from "../lib/api";
 import { useStore } from "../store";
 
-function handleEvent(event: SessionEvent): void {
+function handleClientEvent(event: ClientEvent): void {
+  const store = useStore.getState();
+  switch (event.type) {
+    case "servers-updated": {
+      store.setServers(event.servers);
+      break;
+    }
+    case "focus-thread": {
+      // An OS notification was clicked; main has focused the window, routing is ours.
+      store.openThread(event.threadId);
+      break;
+    }
+  }
+}
+
+function handleEvent(serverId: string, event: ServerEvent): void {
   const store = useStore.getState();
   switch (event.type) {
     case "thread-updated": {
       const startedInitiative =
         event.thread.initiative &&
         !store.threads.find((thread) => thread.id === event.thread.id)?.initiative;
-      store.upsertThread(event.thread);
+      store.upsertThread(event.thread, serverId);
       if (startedInitiative && store.activeThreadId === event.thread.id) {
         store.showPanel("initiative");
       }
@@ -30,7 +45,7 @@ function handleEvent(event: SessionEvent): void {
       break;
     }
     case "threads-sync": {
-      store.setThreads(event.threads, event.archivedThreads);
+      store.setThreads(serverId, event.threads, event.archivedThreads);
       break;
     }
     case "tasks-updated": {
@@ -50,7 +65,7 @@ function handleEvent(event: SessionEvent): void {
       break;
     }
     case "projects-updated": {
-      store.setProjects(event.projects);
+      store.setProjects(serverId, event.projects);
       break;
     }
     case "branches-updated": {
@@ -65,21 +80,30 @@ function handleEvent(event: SessionEvent): void {
       store.upsertDoc(event.doc);
       break;
     }
-    case "focus-thread": {
-      // An OS notification was clicked; main has focused the window, routing is ours.
-      store.openThread(event.threadId);
+    case "devices-updated": {
+      store.setDevices(serverId, event.devices);
+      break;
+    }
+    case "server-updated": {
+      store.setServerInfo(serverId, event.info);
       break;
     }
   }
 }
 
 /**
- * Subscribes the store to main's app events for the lifetime of the app.
- *
- * There is no socket and no connection to lose: the bridge is an in-process IPC channel
- * that exists as long as the renderer does.
+ * Subscribes the store to every server's events, and main's own, for the lifetime of the
+ * app. Connections are main's concern: a server that drops and returns shows up here as a
+ * `servers-updated` status change, and the store reloads it.
  */
 export function SessionSocketProvider({ children }: { children: ReactNode }) {
-  useEffect(() => window[BRIDGE_KEY].onEvent(handleEvent), []);
+  useEffect(() => {
+    const offServer = window[BRIDGE_KEY].onEvent(handleEvent);
+    const offClient = window[BRIDGE_KEY].onClientEvent(handleClientEvent);
+    return () => {
+      offServer();
+      offClient();
+    };
+  }, []);
   return <>{children}</>;
 }

@@ -23,7 +23,7 @@ import type {
   ThreadChatState,
 } from "@agentforge/common/types";
 import { initiativeActivityStmts, threadStmts } from "../db/index.ts";
-import { broadcastNotification } from "../ipc/broadcast.ts";
+import { broadcastNotification } from "../api/broadcast.ts";
 import { errorMeta, logger } from "../lib/logger.ts";
 import { AcpConnection } from "./acpConnection.ts";
 import { CONFIG_CATEGORIES, readAgentConfig } from "./agentConfig.ts";

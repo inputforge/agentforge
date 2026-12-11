@@ -16,6 +16,12 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 
 import {
   BRIDGE_KEY,
+  type ClientArgs,
+  type ClientEvent,
+  type ClientMethod,
+  type ClientResult,
+  IPC_CLIENT,
+  IPC_CLIENT_EVENT,
   IPC_EVENT,
   IPC_INVOKE,
   IPC_PTY_DATA,
@@ -25,67 +31,87 @@ import {
   IPC_PTY_UNSUBSCRIBE,
   IPC_PTY_WRITE,
   type AgentForgeBridge,
-  type IpcArgs,
-  type IpcMethod,
-  type IpcResult,
-  type SessionEvent,
 } from "@agentforge/common/ipc";
+import type { ServerArgs, ServerEvent, ServerMethod, ServerResult } from "@agentforge/common/rpc";
 import { isIpcReply } from "./ipcEnvelope.ts";
 
-const bridge: AgentForgeBridge = {
-  async invoke<M extends IpcMethod>(method: M, ...args: IpcArgs<M>): Promise<IpcResult<M>> {
-    // Main never throws across the boundary — it returns an envelope — because
-    // Electron would rewrite the message to "Error invoking remote method
-    // 'af:invoke': ...". The renderer prints `.message` raw, so unwrap here and
-    // re-throw a clean Error. See ipcEnvelope.ts.
-    const reply: unknown = await ipcRenderer.invoke(IPC_INVOKE, method, args);
+/**
+ * Main never throws across the boundary; it returns an envelope, because Electron would
+ * rewrite the message to "Error invoking remote method …". The renderer prints `.message`
+ * raw, so unwrap here and re-throw a clean Error. See ipcEnvelope.ts.
+ */
+async function unwrap(label: string, pending: Promise<unknown>): Promise<unknown> {
+  const reply = await pending;
+  if (!isIpcReply(reply)) {
+    throw new Error(`malformed IPC reply for ${label}`);
+  }
+  if (!reply.ok) {
+    // Only the message is set: contextBridge rebuilds this Error in the renderer's world
+    // and discards `.name` and any custom property. See ipcEnvelope.ts.
+    throw new Error(reply.error);
+  }
+  return reply.value;
+}
 
-    if (!isIpcReply(reply)) {
-      throw new Error(`malformed IPC reply for ${method}`);
-    }
-    if (!reply.ok) {
-      // Only the message is set: contextBridge rebuilds this Error in the renderer's
-      // world and discards `.name` and any custom property. See ipcEnvelope.ts.
-      throw new Error(reply.error);
-    }
-    return reply.value as IpcResult<M>;
+function listen<A extends unknown[]>(channel: string, listener: (...args: A) => void): () => void {
+  const handler = (_event: IpcRendererEvent, ...args: unknown[]): void => {
+    listener(...(args as A));
+  };
+  ipcRenderer.on(channel, handler);
+  return () => {
+    ipcRenderer.removeListener(channel, handler);
+  };
+}
+
+const bridge: AgentForgeBridge = {
+  async client<M extends ClientMethod>(
+    method: M,
+    ...args: ClientArgs<M>
+  ): Promise<ClientResult<M>> {
+    return (await unwrap(method, ipcRenderer.invoke(IPC_CLIENT, method, args))) as ClientResult<M>;
   },
 
-  onEvent(listener: (event: SessionEvent) => void): () => void {
-    const handler = (_event: IpcRendererEvent, payload: SessionEvent): void => {
-      listener(payload);
-    };
-    ipcRenderer.on(IPC_EVENT, handler);
-    return () => {
-      ipcRenderer.removeListener(IPC_EVENT, handler);
-    };
+  async invoke<M extends ServerMethod>(
+    serverId: string,
+    method: M,
+    ...args: ServerArgs<M>
+  ): Promise<ServerResult<M>> {
+    return (await unwrap(
+      method,
+      ipcRenderer.invoke(IPC_INVOKE, serverId, method, args),
+    )) as ServerResult<M>;
+  },
+
+  onClientEvent(listener: (event: ClientEvent) => void): () => void {
+    return listen(IPC_CLIENT_EVENT, listener);
+  },
+
+  onEvent(listener: (serverId: string, event: ServerEvent) => void): () => void {
+    return listen(IPC_EVENT, listener);
   },
 
   pty: {
     subscribe(
+      serverId: string,
       sessionId: string,
       onData: (data: string) => void,
       onExit: (code: number) => void,
     ): () => void {
-      // Both channels are broadcast to every subscriber, so each listener filters
-      // by sessionId: two terminals open on different agents share the channel.
-      const dataHandler = (_event: IpcRendererEvent, id: string, data: string): void => {
-        if (id === sessionId) {
+      // Both channels carry every session of every server, so each listener filters.
+      const offData = listen(IPC_PTY_DATA, (server: string, id: string, data: string) => {
+        if (server === serverId && id === sessionId) {
           onData(data);
         }
-      };
-      const exitHandler = (_event: IpcRendererEvent, id: string, code: number): void => {
-        if (id === sessionId) {
+      });
+      const offExit = listen(IPC_PTY_EXIT, (server: string, id: string, code: number) => {
+        if (server === serverId && id === sessionId) {
           onExit(code);
         }
-      };
+      });
 
-      ipcRenderer.on(IPC_PTY_DATA, dataHandler);
-      ipcRenderer.on(IPC_PTY_EXIT, exitHandler);
-
-      // Register listeners BEFORE subscribing: main replays scrollback on
+      // Register listeners BEFORE subscribing: the server replays scrollback on
       // subscribe, and a reply that races the listener would drop the history.
-      ipcRenderer.send(IPC_PTY_SUBSCRIBE, sessionId);
+      ipcRenderer.send(IPC_PTY_SUBSCRIBE, serverId, sessionId);
 
       let unsubscribed = false;
       return () => {
@@ -95,18 +121,18 @@ const bridge: AgentForgeBridge = {
           return;
         }
         unsubscribed = true;
-        ipcRenderer.removeListener(IPC_PTY_DATA, dataHandler);
-        ipcRenderer.removeListener(IPC_PTY_EXIT, exitHandler);
-        ipcRenderer.send(IPC_PTY_UNSUBSCRIBE, sessionId);
+        offData();
+        offExit();
+        ipcRenderer.send(IPC_PTY_UNSUBSCRIBE, serverId, sessionId);
       };
     },
 
-    resize(sessionId: string, cols: number, rows: number): void {
-      ipcRenderer.send(IPC_PTY_RESIZE, sessionId, cols, rows);
+    resize(serverId: string, sessionId: string, cols: number, rows: number): void {
+      ipcRenderer.send(IPC_PTY_RESIZE, serverId, sessionId, cols, rows);
     },
 
-    write(sessionId: string, data: string): void {
-      ipcRenderer.send(IPC_PTY_WRITE, sessionId, data);
+    write(serverId: string, sessionId: string, data: string): void {
+      ipcRenderer.send(IPC_PTY_WRITE, serverId, sessionId, data);
     },
   },
 };

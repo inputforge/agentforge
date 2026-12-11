@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 
 import { closeDb, initDb, projectDocStmts, projectStmts, threadStmts } from "../db/index.ts";
-import { initBroadcast, resetBroadcast } from "../ipc/broadcast.ts";
-import { createHandlers } from "../ipc/handlers.ts";
+import { initBroadcast, resetBroadcast } from "../api/broadcast.ts";
+import { createHandlers, type ServerControl } from "../api/handlers.ts";
 import { createAgentforgeTools } from "./agentforgeTools.ts";
 import { ProjectService } from "./ProjectService.ts";
 import { ThreadService } from "./ThreadService.ts";
@@ -82,9 +82,9 @@ test("project docs are shared through IPC and agent tools with isolated, attribu
       });
     }
     const handlers = createHandlers({
-      pickAttachments: async () => [],
-      pickDirectory: async () => null,
       projects,
+      // Nothing here reaches the server's own methods.
+      server: {} as ServerControl,
       threads,
     });
     const writer = connect("Writer", "project-a");
@@ -124,7 +124,7 @@ test("project docs are shared through IPC and agent tools with isolated, attribu
     ).toMatchObject({
       result: { content: [{ text: expect.stringContaining("# Revised") }] },
     });
-    expect(broadcast).toHaveBeenLastCalledWith("af:event", {
+    expect(broadcast).toHaveBeenLastCalledWith({
       doc: expect.objectContaining({
         author: "Writer",
         authorThreadId: "Writer",

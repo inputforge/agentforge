@@ -73,8 +73,8 @@ export function IssueImportModal({
   useEffect(() => {
     let cancelled = false;
     Promise.allSettled([
-      api.integrations.getConfig("github", projectId),
-      api.integrations.getConfig("linear", projectId),
+      api.integrations.getProjectConfig("github", projectId),
+      api.integrations.getProjectConfig("linear", projectId),
     ]).then(([github, linear]) => {
       if (cancelled) {
         return;

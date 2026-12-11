@@ -1,13 +1,19 @@
-import { BRIDGE_KEY } from "@agentforge/common/ipc";
+import {
+  BRIDGE_KEY,
+  type ClientArgs,
+  type ClientMethod,
+  type ClientResult,
+} from "@agentforge/common/ipc";
 import type {
   CreateThreadInput,
   GitHubIssueState,
   IntegrationProvider,
-  IpcArgs,
-  IpcMethod,
-  IpcResult,
   MoveToWorktreeOptions,
-} from "@agentforge/common/ipc";
+  RemoteAccess,
+  ServerArgs,
+  ServerMethod,
+  ServerResult,
+} from "@agentforge/common/rpc";
 import type {
   AgentType,
   DecisionAnswer,
@@ -18,98 +24,182 @@ import type {
 } from "../types";
 
 /**
- * Every call goes through the preload bridge. Method names and their arg/result
- * types come from `IpcMethods` in `packages/common/src/ipc.ts`, so a typo or a signature
- * drift is a compile error rather than a runtime 404.
+ * Typed calls to the servers, through main.
  *
- * Rejections propagate untouched: main throws, `invoke` rejects with that Error,
- * and callers read `.message` exactly as they did with the old fetch wrapper.
+ * Most calls name a project, thread or task, and the server is found from it: a resolver
+ * the store installs maps each to the server it came from. Calls that name none of those
+ * (listing, adding a project, server settings) take the server id explicitly.
+ *
+ * Rejections propagate untouched: callers read `.message`.
  */
-function invoke<M extends IpcMethod>(method: M, ...args: IpcArgs<M>): Promise<IpcResult<M>> {
-  return window[BRIDGE_KEY].invoke(method, ...args);
+
+export interface ServerResolver {
+  project(projectId: string): string;
+  thread(threadId: string): string;
+  task(taskId: string): string;
+}
+
+let resolver: ServerResolver | null = null;
+
+export function setServerResolver(next: ServerResolver): void {
+  resolver = next;
+}
+
+function resolve(): ServerResolver {
+  if (resolver === null) {
+    throw new Error("The store has not installed a server resolver.");
+  }
+  return resolver;
+}
+
+const byProject = (projectId: string) => resolve().project(projectId);
+const byThread = (threadId: string) => resolve().thread(threadId);
+const byTask = (taskId: string) => resolve().task(taskId);
+
+/** `server` may be a lookup, so an unknown id rejects like any other failed call. */
+async function invoke<M extends ServerMethod>(
+  server: string | (() => string),
+  method: M,
+  ...args: ServerArgs<M>
+): Promise<ServerResult<M>> {
+  const serverId = typeof server === "string" ? server : server();
+  return window[BRIDGE_KEY].invoke(serverId, method, ...args);
+}
+
+function client<M extends ClientMethod>(
+  method: M,
+  ...args: ClientArgs<M>
+): Promise<ClientResult<M>> {
+  return window[BRIDGE_KEY].client(method, ...args);
+}
+
+/** A PTY session lives on one server; a terminal needs both to attach. */
+export interface ShellSession {
+  serverId: string;
+  id: string;
+  cwd: string;
 }
 
 export const api = {
   agents: {
-    claudePath: () => invoke("agents.claude.path"),
+    claudePath: (serverId: string) => invoke(serverId, "agents.claude.path"),
     config: (projectId: string, agentType: AgentType, customCommand?: string) =>
-      invoke("agents.config", projectId, agentType, customCommand),
+      invoke(() => byProject(projectId), "agents.config", projectId, agentType, customCommand),
   },
   attachments: {
-    pick: () => invoke("attachments.pick"),
+    /** Files bound for a remote server are uploaded to it by main. */
+    pick: (serverId: string) => client("attachments.pick", serverId),
+    pickForThread: async (threadId: string) => client("attachments.pick", byThread(threadId)),
+    pickForProject: async (projectId: string) => client("attachments.pick", byProject(projectId)),
+  },
+  devices: {
+    invite: (serverId: string, host: string) => invoke(serverId, "devices.invite", host),
+    list: (serverId: string) => invoke(serverId, "devices.list"),
+    revoke: (serverId: string, id: string) => invoke(serverId, "devices.revoke", id),
+  },
+  dialogs: {
+    pickDirectory: () => client("dialogs.pickDirectory"),
   },
   docs: {
-    create: (projectId: string, content: DocContent) => invoke("docs.create", projectId, content),
-    history: (projectId: string, id: string) => invoke("docs.history", projectId, id),
-    list: (projectId: string) => invoke("docs.list", projectId),
+    create: (projectId: string, content: DocContent) =>
+      invoke(() => byProject(projectId), "docs.create", projectId, content),
+    history: (projectId: string, id: string) =>
+      invoke(() => byProject(projectId), "docs.history", projectId, id),
+    list: (projectId: string) => invoke(() => byProject(projectId), "docs.list", projectId),
     read: (projectId: string, id: string, revision?: number) =>
-      invoke("docs.read", projectId, id, revision),
+      invoke(() => byProject(projectId), "docs.read", projectId, id, revision),
     update: (projectId: string, id: string, revision: number, content: DocContent) =>
-      invoke("docs.update", projectId, id, revision, content),
+      invoke(() => byProject(projectId), "docs.update", projectId, id, revision, content),
+  },
+  fs: {
+    listDirectory: (serverId: string, path?: string) => invoke(serverId, "fs.listDirectory", path),
   },
   initiatives: {
-    acknowledgeHandoff: (activityId: number) =>
-      invoke("initiatives.acknowledgeHandoff", activityId),
-    handoffs: (coordinatorId: string, recipientId?: string) =>
-      invoke("initiatives.handoffs", coordinatorId, recipientId),
+    acknowledgeHandoff: (coordinatorId: string, activityId: number) =>
+      invoke(() => byThread(coordinatorId), "initiatives.acknowledgeHandoff", activityId),
     activity: (coordinatorId: string, before?: number) =>
-      invoke("initiatives.activity", coordinatorId, before),
+      invoke(() => byThread(coordinatorId), "initiatives.activity", coordinatorId, before),
+    handoffs: (coordinatorId: string, recipientId?: string) =>
+      invoke(() => byThread(coordinatorId), "initiatives.handoffs", coordinatorId, recipientId),
   },
   integrations: {
     codex: {
-      status: () => invoke("integrations.codex.status"),
+      status: (serverId: string) => invoke(serverId, "integrations.codex.status"),
     },
-    deleteConfig: (provider: IntegrationProvider, projectId: string | null) =>
-      invoke("integrations.deleteConfig", provider, projectId),
-    disconnectAccount: (provider: IntegrationProvider) =>
-      invoke("integrations.disconnectAccount", provider),
-    getConfig: (provider: IntegrationProvider, projectId: string | null) =>
-      invoke("integrations.getConfig", provider, projectId),
+    /** `projectId` null addresses the server's global scope. */
+    deleteConfig: (serverId: string, provider: IntegrationProvider, projectId: string | null) =>
+      invoke(serverId, "integrations.deleteConfig", provider, projectId),
+    disconnectAccount: (serverId: string, provider: IntegrationProvider) =>
+      invoke(serverId, "integrations.disconnectAccount", provider),
+    getConfig: (serverId: string, provider: IntegrationProvider, projectId: string | null) =>
+      invoke(serverId, "integrations.getConfig", provider, projectId),
+    /** A project's effective settings, on whichever server it lives. */
+    getProjectConfig: (provider: IntegrationProvider, projectId: string) =>
+      invoke(() => byProject(projectId), "integrations.getConfig", provider, projectId),
     github: {
       listIssues: (projectId: string, state: GitHubIssueState = "open") =>
-        invoke("integrations.github.listIssues", projectId, state),
+        invoke(() => byProject(projectId), "integrations.github.listIssues", projectId, state),
     },
     linear: {
-      listIssues: (projectId: string) => invoke("integrations.linear.listIssues", projectId),
-      listTeams: () => invoke("integrations.linear.listTeams"),
+      listIssues: (projectId: string) =>
+        invoke(() => byProject(projectId), "integrations.linear.listIssues", projectId),
+      listTeams: (serverId: string) => invoke(serverId, "integrations.linear.listTeams"),
     },
     saveConfig: (
+      serverId: string,
       provider: IntegrationProvider,
       data: Record<string, string>,
       projectId: string | null,
-    ) => invoke("integrations.saveConfig", provider, data, projectId),
+    ) => invoke(serverId, "integrations.saveConfig", provider, data, projectId),
   },
 
   projects: {
-    add: (path: string) => invoke("projects.add", path),
-    list: () => invoke("projects.list"),
-    pickDirectory: () => invoke("projects.pickDirectory"),
-    remove: (id: string) => invoke("projects.remove", id),
+    add: (serverId: string, path: string) => invoke(serverId, "projects.add", path),
+    list: (serverId: string) => invoke(serverId, "projects.list"),
+    remove: (id: string) => invoke(() => byProject(id), "projects.remove", id),
     update: (id: string, data: { name?: string; baseBranch?: string }) =>
-      invoke("projects.update", id, data),
+      invoke(() => byProject(id), "projects.update", id, data),
   },
 
   remote: {
-    listBranches: (projectId: string) => invoke("remote.listBranches", projectId),
-    pull: (projectId: string) => invoke("remote.pull", projectId),
+    listBranches: (projectId: string) =>
+      invoke(() => byProject(projectId), "remote.listBranches", projectId),
+    pull: (projectId: string) => invoke(() => byProject(projectId), "remote.pull", projectId),
+  },
+
+  server: {
+    info: (serverId: string) => invoke(serverId, "server.info"),
+    rename: (serverId: string, name: string) => invoke(serverId, "server.rename", name),
+    setRemoteAccess: (serverId: string, access: RemoteAccess | null) =>
+      invoke(serverId, "server.setRemoteAccess", access),
+  },
+
+  servers: {
+    list: () => client("servers.list"),
+    pair: (link: string) => client("servers.pair", link),
+    reconnect: (id: string) => client("servers.reconnect", id),
+    remove: (id: string) => client("servers.remove", id),
   },
 
   shell: {
-    create: (projectId: string) => invoke("shell.create", projectId),
-    kill: (id: string) => invoke("shell.kill", id),
+    create: async (projectId: string): Promise<ShellSession> => {
+      const serverId = byProject(projectId);
+      return { ...(await invoke(serverId, "shell.create", projectId)), serverId };
+    },
+    kill: (session: ShellSession) => invoke(session.serverId, "shell.kill", session.id),
   },
 
   tasks: {
     create: (data: { threadId: string; title: string; notes?: string }) =>
-      invoke("tasks.create", data),
-    delete: (id: string) => invoke("tasks.delete", id),
+      invoke(() => byThread(data.threadId), "tasks.create", data),
+    delete: (id: string) => invoke(() => byTask(id), "tasks.delete", id),
     importIssues: (threadId: string, issues: IssueImport[]) =>
-      invoke("tasks.importIssues", threadId, issues),
-    list: () => invoke("tasks.list"),
+      invoke(() => byThread(threadId), "tasks.importIssues", threadId, issues),
+    list: (serverId: string) => invoke(serverId, "tasks.list"),
     move: (id: string, status: TaskStatus, position?: number) =>
-      invoke("tasks.move", id, status, position),
+      invoke(() => byTask(id), "tasks.move", id, status, position),
     update: (id: string, data: { title?: string; notes?: string }) =>
-      invoke("tasks.update", id, data),
+      invoke(() => byTask(id), "tasks.update", id, data),
   },
 
   threads: {
@@ -120,35 +210,49 @@ export const api = {
       startLine: number,
       endLine: number,
       content: string,
-    ) => invoke("threads.addComment", id, filePath, side, startLine, endLine, content),
+    ) =>
+      invoke(
+        () => byThread(id),
+        "threads.addComment",
+        id,
+        filePath,
+        side,
+        startLine,
+        endLine,
+        content,
+      ),
     answerDecision: (id: string, decisionId: string, answer: DecisionAnswer) =>
-      invoke("threads.answerDecision", id, decisionId, answer),
-    archive: (id: string) => invoke("threads.archive", id),
-    commit: (id: string) => invoke("threads.commit", id),
-    create: (input: CreateThreadInput) => invoke("threads.create", input),
-    createShell: (id: string) => invoke("threads.createShell", id),
-    delete: (id: string) => invoke("threads.delete", id),
+      invoke(() => byThread(id), "threads.answerDecision", id, decisionId, answer),
+    archive: (id: string) => invoke(() => byThread(id), "threads.archive", id),
+    commit: (id: string) => invoke(() => byThread(id), "threads.commit", id),
+    config: (id: string) => invoke(() => byThread(id), "threads.config", id),
+    create: (input: CreateThreadInput) =>
+      invoke(() => byProject(input.projectId), "threads.create", input),
+    createShell: async (id: string): Promise<ShellSession> => {
+      const serverId = byThread(id);
+      return { ...(await invoke(serverId, "threads.createShell", id)), serverId };
+    },
+    delete: (id: string) => invoke(() => byThread(id), "threads.delete", id),
     deleteComment: (id: string, commentId: string) =>
-      invoke("threads.deleteComment", id, commentId),
-    exitPlanMode: (id: string) => invoke("threads.exitPlanMode", id),
-    getChat: (id: string) => invoke("threads.getChat", id),
-    getDiff: (id: string) => invoke("threads.getDiff", id),
-    interrupt: (id: string) => invoke("threads.interrupt", id),
-    list: () => invoke("threads.list"),
-    listArchived: () => invoke("threads.listArchived"),
-    listComments: (id: string) => invoke("threads.listComments", id),
-    markRead: (id: string) => invoke("threads.markRead", id),
+      invoke(() => byThread(id), "threads.deleteComment", id, commentId),
+    exitPlanMode: (id: string) => invoke(() => byThread(id), "threads.exitPlanMode", id),
+    getChat: (id: string) => invoke(() => byThread(id), "threads.getChat", id),
+    getDiff: (id: string) => invoke(() => byThread(id), "threads.getDiff", id),
+    interrupt: (id: string) => invoke(() => byThread(id), "threads.interrupt", id),
+    list: (serverId: string) => invoke(serverId, "threads.list"),
+    listArchived: (serverId: string) => invoke(serverId, "threads.listArchived"),
+    listComments: (id: string) => invoke(() => byThread(id), "threads.listComments", id),
+    markRead: (id: string) => invoke(() => byThread(id), "threads.markRead", id),
     moveToWorktree: (id: string, options?: MoveToWorktreeOptions) =>
-      invoke("threads.moveToWorktree", id, options),
-    rebase: (id: string) => invoke("threads.rebase", id),
-    rename: (id: string, title: string) => invoke("threads.rename", id, title),
-    restart: (id: string) => invoke("threads.restart", id),
-    config: (id: string) => invoke("threads.config", id),
+      invoke(() => byThread(id), "threads.moveToWorktree", id, options),
+    rebase: (id: string) => invoke(() => byThread(id), "threads.rebase", id),
+    rename: (id: string, title: string) => invoke(() => byThread(id), "threads.rename", id, title),
+    restart: (id: string) => invoke(() => byThread(id), "threads.restart", id),
     send: (id: string, text: string, clientId?: string, options?: PromptOptions) =>
-      invoke("threads.send", id, text, clientId, options),
+      invoke(() => byThread(id), "threads.send", id, text, clientId, options),
     setBaseBranch: (id: string, baseBranch: string) =>
-      invoke("threads.setBaseBranch", id, baseBranch),
-    submitReview: (id: string) => invoke("threads.submitReview", id),
-    unarchive: (id: string) => invoke("threads.unarchive", id),
+      invoke(() => byThread(id), "threads.setBaseBranch", id, baseBranch),
+    submitReview: (id: string) => invoke(() => byThread(id), "threads.submitReview", id),
+    unarchive: (id: string) => invoke(() => byThread(id), "threads.unarchive", id),
   },
 };
