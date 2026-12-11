@@ -1,11 +1,10 @@
 /**
- * IPC contract between Electron main (backend) and the renderer (frontend).
+ * The contract between a client (the desktop app's main process) and a server.
  *
- * Single source of truth for channel names and the method surface. Both sides
- * import from here: main registers handlers keyed by `IpcMethod`, the renderer
- * invokes them through the preload bridge.
- *
- * Replaces the former REST + WebSocket transport. There is no HTTP server.
+ * A server runs agents, PTYs and git for the projects on its machine. Clients reach it over
+ * a local socket or, from another machine, over a Noise-secured connection
+ * (`@agentforge/protocol`). Both ends check method names and argument shapes against this
+ * file. The renderer never talks to a server directly: see `ipc.ts`.
  */
 
 import type {
@@ -38,31 +37,9 @@ import type {
   ThreadMode,
 } from "./types.ts";
 
-// ─── Channels ─────────────────────────────────────────────────────────────────
+// ─── Events (server → client) ─────────────────────────────────────────────────
 
-/** Renderer → main, request/response. Payload: [IpcMethod, unknown[]]. */
-export const IPC_INVOKE = "af:invoke";
-/** Main → renderer, broadcast app events. Payload: SessionEvent. */
-export const IPC_EVENT = "af:event";
-/** Main → renderer, PTY output. Payload: [sessionId, string]. */
-export const IPC_PTY_DATA = "af:pty:data";
-/** Main → renderer, PTY ended. Payload: [sessionId, exitCode]. */
-export const IPC_PTY_EXIT = "af:pty:exit";
-/** Renderer → main, fire-and-forget keystrokes. Payload: [sessionId, string]. */
-export const IPC_PTY_WRITE = "af:pty:write";
-/** Renderer → main, fire-and-forget. Payload: [sessionId, cols, rows]. */
-export const IPC_PTY_RESIZE = "af:pty:resize";
-/** Renderer → main, attach to a session and replay scrollback. Payload: [sessionId]. */
-export const IPC_PTY_SUBSCRIBE = "af:pty:subscribe";
-/** Renderer → main, detach. Payload: [sessionId]. */
-export const IPC_PTY_UNSUBSCRIBE = "af:pty:unsubscribe";
-
-/** Name the preload bridge is exposed under on `window`. */
-export const BRIDGE_KEY = "agentforge";
-
-// ─── Events (main → renderer) ─────────────────────────────────────────────────
-
-export type SessionEvent =
+export type ServerEvent =
   | { type: "thread-updated"; thread: Thread }
   /** The full live (non-archived) thread list. Sent when threads appear or disappear. */
   | { type: "threads-sync"; threads: Thread[]; archivedThreads: Thread[] }
@@ -75,15 +52,11 @@ export type SessionEvent =
   | { type: "notification"; notification: NotificationPayload }
   | { type: "projects-updated"; projects: Project[] }
   | { type: "branches-updated"; projectId: string }
-  /**
-   * Open a thread, asked for by the main process rather than the user.
-   *
-   * The only emitter is a click on an OS notification: main focuses the window, then
-   * tells the renderer where to go, because routing lives in the renderer.
-   */
-  | { type: "focus-thread"; threadId: string };
+  | { type: "devices-updated"; devices: PairedDevice[] }
+  /** The server was renamed or its remote access changed. */
+  | { type: "server-updated"; info: ServerInfo };
 
-// ─── Method surface (renderer → main) ─────────────────────────────────────────
+// ─── Method surface (client → server) ──────────────────────────────────────────
 
 export interface CreateThreadInput extends PromptOptions {
   projectId: string;
@@ -107,17 +80,73 @@ export interface MoveToWorktreeOptions {
   carryChanges?: boolean;
 }
 
-export interface IpcMethods {
+/** What a server says about itself. */
+export interface ServerInfo {
+  /** Fingerprint of the server's public key; stable for the life of its data directory. */
+  id: string;
+  name: string;
+  version: string;
+  platform: string;
+  /** The machine's network name: a starting point for the address in a pairing link. */
+  hostname: string;
+  /** The server's home directory: where a directory browser starts. */
+  homeDir: string;
+  /** Where it accepts paired devices; null when remote access is off. */
+  remoteAccess: RemoteAccess | null;
+}
+
+export interface RemoteAccess {
+  host: string;
+  port: number;
+}
+
+export interface PairedDevice {
+  /** Fingerprint of the device's public key. */
+  id: string;
+  name: string;
+  pairedAt: number;
+  lastSeenAt: number | null;
+  connected: boolean;
+}
+
+export interface PairingInvite {
+  /** `agentforge://pair?...`: a one-time credential, valid until `expiresAt`. */
+  link: string;
+  expiresAt: number;
+}
+
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  isGitRepo: boolean;
+}
+
+export interface DirectoryListing {
+  path: string;
+  /** null at the filesystem root. */
+  parent: string | null;
+  isGitRepo: boolean;
+  /** Subdirectories only; hidden ones are left out. */
+  entries: DirectoryEntry[];
+}
+
+export interface ServerMethods {
   "agents.claude.path": () => string | null;
   "agents.config": (
     projectId: string,
     agentType: AgentType,
     customCommand?: string,
   ) => AgentConfigOption[] | null;
-  "attachments.pick": () => PromptAttachment[];
+  /** Stores a file on the server so a prompt can attach it. `data` is base64. */
+  "attachments.upload": (name: string, data: string) => PromptAttachment;
   "initiatives.handoffs": (coordinatorId: string, recipientId?: string) => InitiativeActivity[];
   "initiatives.acknowledgeHandoff": (activityId: number) => void;
   "initiatives.activity": (coordinatorId: string, before?: number) => InitiativeActivityPage;
+  "devices.list": () => PairedDevice[];
+  /** A one-time pairing link. `host` is how the new device will reach this server. */
+  "devices.invite": (host: string) => PairingInvite;
+  /** Forget a device and drop its connections. */
+  "devices.revoke": (id: string) => void;
   "docs.create": (projectId: string, content: DocContent) => ProjectDoc;
   "docs.history": (projectId: string, id: string) => DocRevision[];
   "docs.list": (projectId: string) => ProjectDocSummary[];
@@ -128,6 +157,8 @@ export interface IpcMethods {
     revision: number,
     content: DocContent,
   ) => ProjectDoc;
+  /** A directory's subdirectories, for picking a project on a server with no OS dialog. */
+  "fs.listDirectory": (path?: string) => DirectoryListing;
   "integrations.codex.status": () => CodexStatus;
   /**
    * Integration methods take a `projectId`; `null` addresses the global scope, whose values
@@ -151,8 +182,6 @@ export interface IpcMethods {
     projectId: string | null,
   ) => { ok: boolean };
 
-  /** Show the OS folder picker. Resolves null if the user cancels. */
-  "projects.pickDirectory": () => string | null;
   /** Register the git repo containing `path`. Rejects if it is not one or already added. */
   "projects.add": (path: string) => Project;
   "projects.list": () => Project[];
@@ -163,6 +192,11 @@ export interface IpcMethods {
   "remote.listBranches": (projectId: string) => { branches: GitBranchInfo[] };
   /** Fast-forward the project's base branch from origin. */
   "remote.pull": (projectId: string) => void;
+
+  "server.info": () => ServerInfo;
+  /** Turn remote access on (or move it), or off with null. Persists across restarts. */
+  "server.setRemoteAccess": (access: RemoteAccess | null) => ServerInfo;
+  "server.rename": (name: string) => ServerInfo;
 
   "shell.create": (projectId: string) => { id: string; cwd: string };
   "shell.kill": (id: string) => void;
@@ -225,27 +259,24 @@ export interface IpcMethods {
 export type IntegrationProvider = "github" | "linear";
 export type GitHubIssueState = "open" | "closed" | "all";
 
-export type IpcMethod = keyof IpcMethods;
+export type ServerMethod = keyof ServerMethods;
 
-/** Args tuple for a method. */
-export type IpcArgs<M extends IpcMethod> = Parameters<IpcMethods[M]>;
-/** Resolved result for a method — handlers may be sync or async. */
-export type IpcResult<M extends IpcMethod> = Awaited<ReturnType<IpcMethods[M]>>;
+export type ServerArgs<M extends ServerMethod> = Parameters<ServerMethods[M]>;
+/** Resolved result for a method; handlers may be sync or async. */
+export type ServerResult<M extends ServerMethod> = Awaited<ReturnType<ServerMethods[M]>>;
 
-/**
- * Main-side handler map. Handlers may return a promise; the renderer always
- * awaits. Kept structurally separate from `IpcMethods` so main can be async
- * where the contract is sync.
- */
-export type IpcHandlers = {
-  [M in IpcMethod]: (...args: IpcArgs<M>) => IpcResult<M> | Promise<IpcResult<M>>;
+export type ServerHandlers = {
+  [M in ServerMethod]: (...args: ServerArgs<M>) => ServerResult<M> | Promise<ServerResult<M>>;
 };
 
-/** Set of valid method names, for validating untrusted renderer input in main. */
-export const IPC_METHOD_NAMES: readonly IpcMethod[] = [
+/** Every method name, for validating what a client sends before dispatching it. */
+export const SERVER_METHOD_NAMES: readonly ServerMethod[] = [
   "agents.claude.path",
   "agents.config",
-  "attachments.pick",
+  "attachments.upload",
+  "devices.invite",
+  "devices.list",
+  "devices.revoke",
   "initiatives.activity",
   "initiatives.handoffs",
   "initiatives.acknowledgeHandoff",
@@ -254,6 +285,7 @@ export const IPC_METHOD_NAMES: readonly IpcMethod[] = [
   "docs.list",
   "docs.read",
   "docs.update",
+  "fs.listDirectory",
   "integrations.codex.status",
   "integrations.deleteConfig",
   "integrations.disconnectAccount",
@@ -264,11 +296,13 @@ export const IPC_METHOD_NAMES: readonly IpcMethod[] = [
   "integrations.saveConfig",
   "projects.add",
   "projects.list",
-  "projects.pickDirectory",
   "projects.remove",
   "projects.update",
   "remote.listBranches",
   "remote.pull",
+  "server.info",
+  "server.rename",
+  "server.setRemoteAccess",
   "shell.create",
   "shell.kill",
   "tasks.create",
@@ -303,21 +337,3 @@ export const IPC_METHOD_NAMES: readonly IpcMethod[] = [
   "threads.submitReview",
   "threads.unarchive",
 ] as const;
-
-// ─── Bridge surface (what preload exposes on window) ───────────────────────────
-
-export interface AgentForgeBridge {
-  invoke<M extends IpcMethod>(method: M, ...args: IpcArgs<M>): Promise<IpcResult<M>>;
-  /** Subscribe to app events. Returns an unsubscribe fn. */
-  onEvent(listener: (event: SessionEvent) => void): () => void;
-  pty: {
-    /** Attach to a session; main replays scrollback on subscribe. Returns unsubscribe. */
-    subscribe(
-      sessionId: string,
-      onData: (data: string) => void,
-      onExit: (code: number) => void,
-    ): () => void;
-    write(sessionId: string, data: string): void;
-    resize(sessionId: string, cols: number, rows: number): void;
-  };
-}

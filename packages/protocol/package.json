@@ -5,6 +5,7 @@
   "description": "Wire protocol: framing, RPC, Noise encryption and device identities.",
   "type": "module",
   "exports": {
+    ".": "./src/index.ts",
     "./*": "./src/*.ts"
   }
 }

@@ -7,7 +7,7 @@ import { expect, test, vi } from "vitest";
 import { closeDb, initDb, projectStmts } from "../db/index.ts";
 import { ProjectService } from "../services/ProjectService.ts";
 import { ThreadService } from "../services/ThreadService.ts";
-import { createHandlers } from "./handlers.ts";
+import { createHandlers, type ServerControl } from "./handlers.ts";
 
 vi.mock("../services/GlobalConfigService.ts", () => ({
   globalConfig: { getPat: () => null },
@@ -30,8 +30,8 @@ test("a project can override a Linear team default with all teams and restore in
     const handlers = createHandlers({
       projects: new ProjectService(broadcast),
       threads: new ThreadService(broadcast),
-      pickDirectory: () => Promise.resolve(null),
-      pickAttachments: () => Promise.resolve([]),
+      // Nothing here reaches the server's own methods.
+      server: {} as ServerControl,
     });
 
     handlers["integrations.saveConfig"]("linear", { teamId: "app-team" }, null);

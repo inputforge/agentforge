@@ -1,17 +1,23 @@
 /**
- * Every invokable method, ported 1:1 from the former REST routes.
+ * Every method a client can call.
  *
- * Error convention: the old client turned any non-2xx into `Error("API <status>: <text>")`,
- * so the UI only ever saw the message. Handlers throw plain `Error` with the same
- * human-readable message; `ipcMain.handle` surfaces it as a rejected promise in the
- * renderer. Renderer input is untrusted, so payload validation is preserved.
+ * Handlers throw plain `Error`s with a human-readable message; the hub returns that message
+ * to the client, and the UI shows it as is. Client input is untrusted, so payloads are
+ * validated here.
  */
 
 import { randomUUID } from "node:crypto";
 
 import { z } from "zod";
 
-import type { IntegrationProvider, IpcHandlers } from "@agentforge/common/ipc";
+import type {
+  IntegrationProvider,
+  PairedDevice,
+  PairingInvite,
+  RemoteAccess,
+  ServerHandlers,
+  ServerInfo,
+} from "@agentforge/common/rpc";
 import type { DiffComment, IntegrationConfig, PromptAttachment } from "@agentforge/common/types";
 import {
   diffCommentStmts,
@@ -21,6 +27,7 @@ import {
   taskStmts,
   threadStmts,
 } from "../db/index.ts";
+import { listDirectory } from "../lib/listDirectory.ts";
 import { errorMeta, logger } from "../lib/logger.ts";
 import { discoverConfig } from "../services/agentConfig.ts";
 import { resolveClaudePath } from "../services/claudeAcpChannel.ts";
@@ -42,7 +49,7 @@ import { requireThread, type ThreadService } from "../services/ThreadService.ts"
 import { threadSessions } from "../services/ThreadSessionManager.ts";
 import { killShellSession, spawnShellSession } from "./broadcast.ts";
 
-const log = logger.child("ipc");
+const log = logger.child("api");
 
 const providerSchema = z.enum(["github", "linear"]);
 const issueStateSchema = z.enum(["all", "closed", "open"]);
@@ -138,25 +145,33 @@ function buildReviewMessage(comments: DiffComment[]): string {
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
+/** What only the server process knows: its identity, listeners, devices and disk. */
+export interface ServerControl {
+  info(): ServerInfo;
+  rename(name: string): ServerInfo;
+  setRemoteAccess(access: RemoteAccess | null): Promise<ServerInfo>;
+  listDevices(): PairedDevice[];
+  inviteDevice(host: string): PairingInvite;
+  revokeDevice(id: string): void;
+  uploadAttachment(name: string, data: string): Promise<PromptAttachment>;
+}
+
 export interface HandlerDeps {
   threads: ThreadService;
   projects: ProjectService;
-  /** The OS folder picker. Injected because `packages/server` may not import electron. */
-  pickDirectory: () => Promise<string | null>;
-  pickAttachments: () => Promise<PromptAttachment[]>;
+  server: ServerControl;
 }
 
-export function createHandlers({
-  threads,
-  projects,
-  pickDirectory,
-  pickAttachments,
-}: HandlerDeps): IpcHandlers {
+export function createHandlers({ threads, projects, server }: HandlerDeps): ServerHandlers {
   return {
     "agents.claude.path": resolveClaudePath,
     "agents.config": (projectId, agentType, customCommand) =>
       discoverConfig(requireProject(projectId).localPath, agentType, customCommand),
-    "attachments.pick": pickAttachments,
+    "attachments.upload": (name, data) => server.uploadAttachment(name, data),
+    "devices.invite": (host) => server.inviteDevice(host),
+    "devices.list": () => server.listDevices(),
+    "devices.revoke": (id) => server.revokeDevice(id),
+    "fs.listDirectory": (path) => listDirectory(path),
     "initiatives.activity": listInitiativeActivity,
     "initiatives.handoffs": pendingInitiativeHandoffs,
     "initiatives.acknowledgeHandoff": (id) => acknowledgeInitiativeHandoff(id),
@@ -247,8 +262,6 @@ export function createHandlers({
 
     "projects.list": () => projectStmts.list.all(),
 
-    "projects.pickDirectory": () => pickDirectory(),
-
     "projects.remove": (id) => projects.remove(id),
 
     "projects.update": (id, data) => projects.update(id, data),
@@ -267,6 +280,10 @@ export function createHandlers({
       const project = requireProject(projectId);
       await gitFor(project.id).pull(project.baseBranch);
     },
+
+    "server.info": () => server.info(),
+    "server.rename": (name) => server.rename(name),
+    "server.setRemoteAccess": (access) => server.setRemoteAccess(access),
 
     "shell.create": (projectId) => {
       const cwd = requireProject(projectId).localPath;

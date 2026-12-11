@@ -1,12 +1,14 @@
 /**
  * The Noise Protocol Framework (revision 34), for the two handshakes AgentForge uses:
  *
- *   Noise_IK_25519_ChaChaPoly_SHA256      every connection from a paired device
- *   Noise_XXpsk3_25519_ChaChaPoly_SHA256  pairing, with the one-time token as the PSK
+ *   Noise_IK_25519_AESGCM_SHA256      every connection from a paired device
+ *   Noise_XXpsk3_25519_AESGCM_SHA256  pairing, with the one-time token as the PSK
  *
- * Built on node:crypto alone: X25519, ChaCha20-Poly1305 and SHA-256 are all native there,
- * and a crypto dependency would be one more thing to audit. Checked against the cacophony
- * test vectors (noise.test.ts).
+ * Built on node:crypto alone: X25519, AES-256-GCM and SHA-256 are all native there, and a
+ * crypto dependency would be one more thing to audit. AESGCM rather than ChaChaPoly
+ * because Electron's Node is built on BoringSSL, whose `createCipheriv` has no
+ * chacha20-poly1305, and the local server and the desktop client both run on it.
+ * Checked against the cacophony test vectors (noise.test.ts).
  */
 
 import {
@@ -122,8 +124,9 @@ export class CipherState {
     if (this.nonce >= 0xffffffffffffffffn) {
       throw new Error("noise: nonce exhausted");
     }
+    // AESGCM's nonce: 32 zero bits, then the counter big-endian (ChaChaPoly's is little).
     const nonce = Buffer.alloc(12);
-    nonce.writeBigUInt64LE(this.nonce, 4);
+    nonce.writeBigUInt64BE(this.nonce, 4);
     return nonce;
   }
 
@@ -131,10 +134,10 @@ export class CipherState {
     if (this.key === null) {
       return Buffer.from(plaintext);
     }
-    const cipher = createCipheriv("chacha20-poly1305", this.key, this.nonceBytes(), {
+    const cipher = createCipheriv("aes-256-gcm", this.key, this.nonceBytes(), {
       authTagLength: TAGLEN,
     });
-    cipher.setAAD(ad, { plaintextLength: plaintext.length });
+    cipher.setAAD(ad);
     const out = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
     this.nonce += 1n;
     return out;
@@ -148,10 +151,10 @@ export class CipherState {
       throw new Error("noise: ciphertext shorter than its tag");
     }
     const body = ciphertext.subarray(0, ciphertext.length - TAGLEN);
-    const decipher = createDecipheriv("chacha20-poly1305", this.key, this.nonceBytes(), {
+    const decipher = createDecipheriv("aes-256-gcm", this.key, this.nonceBytes(), {
       authTagLength: TAGLEN,
     });
-    decipher.setAAD(ad, { plaintextLength: body.length });
+    decipher.setAAD(ad);
     decipher.setAuthTag(ciphertext.subarray(ciphertext.length - TAGLEN));
     let out: Buffer;
     try {
@@ -243,14 +246,14 @@ export const IK: Pattern = {
     ["e", "es", "s", "ss"],
     ["e", "ee", "se"],
   ],
-  name: "Noise_IK_25519_ChaChaPoly_SHA256",
+  name: "Noise_IK_25519_AESGCM_SHA256",
   psk: false,
   responderStaticKnown: true,
 };
 
 export const XXpsk3: Pattern = {
   messages: [["e"], ["e", "ee", "s", "es"], ["s", "se", "psk"]],
-  name: "Noise_XXpsk3_25519_ChaChaPoly_SHA256",
+  name: "Noise_XXpsk3_25519_AESGCM_SHA256",
   psk: true,
   responderStaticKnown: false,
 };
