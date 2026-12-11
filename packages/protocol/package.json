@@ -6,8 +6,5 @@
   "type": "module",
   "exports": {
     "./*": "./src/*.ts"
-  },
-  "dependencies": {
-    "@agentforge/common": "*"
   }
 }

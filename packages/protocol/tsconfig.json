@@ -1,6 +1,5 @@
 {
   "extends": "../../tsconfig.node.json",
-  "compilerOptions": { "outDir": "out/types" },
-  "references": [{ "path": "../common" }],
-  "include": ["src"]
+  "compilerOptions": { "outDir": "out/types", "resolveJsonModule": true },
+  "include": ["src", "src/*.json"]
 }

@@ -2,6 +2,7 @@
   "files": [],
   "references": [
     { "path": "packages/common" },
+    { "path": "packages/protocol" },
     { "path": "packages/server" },
     { "path": "packages/ui" },
     { "path": "packages/desktop" }
