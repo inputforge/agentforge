@@ -1,0 +1,20 @@
+{
+  // Shared by the packages that run on Node: server, protocol and the desktop main process.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2023"],
+    "strict": true,
+    "skipLibCheck": true,
+    // Every Node package runs on Node 24 (Electron 43's Node, or plain Node for a headless
+    // server). Restrict globals and builtins to it so browser-only APIs fail type-checking.
+    "types": ["node"],
+    "allowImportingTsExtensions": true,
+    "composite": true,
+    "declaration": true,
+    // Declarations only: esbuild does the real bundling. `composite` needs them so that
+    // dependent packages type-check against this one through project references.
+    "emitDeclarationOnly": true
+  }
+}

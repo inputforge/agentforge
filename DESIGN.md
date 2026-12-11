@@ -45,7 +45,7 @@ A new theme must:
   never the sole carrier of information), and `on-accent` on `accent` ≥ 4.5:1;
 - supply the matching terminal ANSI palette and diff highlighter theme.
 
-Themes live in `src/frontend/theme/themes.ts`, the single source for CSS variables, the
+Themes live in `packages/ui/src/theme/themes.ts`, the single source for CSS variables, the
 xterm palette and the diff theme. The choice is a renderer preference (localStorage), applied
 to `<html>` before the first paint so nothing flashes.
 
@@ -121,7 +121,7 @@ tokens when one exists.
 
 ## The unit **[checked]**
 
-**1 unit = 0.25rem = 4px**, defined once as `--spacing` in `src/frontend/index.css`. Tailwind's
+**1 unit = 0.25rem = 4px**, defined once as `--spacing` in `packages/ui/src/index.css`. Tailwind's
 numeric utilities count units (`p-3` is 3 units, 12px). Every dimension is a whole number of
 units:
 

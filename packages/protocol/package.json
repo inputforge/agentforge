@@ -1,0 +1,13 @@
+{
+  "name": "@agentforge/protocol",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Wire protocol: framing, RPC, Noise encryption and device identities.",
+  "type": "module",
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "dependencies": {
+    "@agentforge/common": "*"
+  }
+}

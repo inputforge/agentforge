@@ -58,10 +58,10 @@ esbuild bundles the Electron entrypoints. Two hard consequences:
   pins `pool: "forks"` — node-pty is a native N-API addon, and a forked child is a
   plain Node process, which is what the addon expects — and raises the timeout, since
   the pty suite polls real shells.
-- **`src/backend` must use Node APIs.** `src/backend/tsconfig.json` sets
+- **`packages/server` must use Node APIs.** `packages/server/src/tsconfig.json` sets
   `"types": ["node"]` so incompatible runtime globals become compile errors.
 
-`src/backend` must also never import `electron` — main injects `send` and
+`packages/server` must also never import `electron` — main injects `send` and
 `pickDirectory` callbacks into `startBackend()`. That keeps the backend testable and Electron-agnostic.
 
 ## Architecture
@@ -88,7 +88,7 @@ Tickets do not exist: GitHub/Linear issues are only imported into threads as tas
    `ThreadSessionManager` starts the agent and sends the prompt.
 2. Agents speak **ACP** (Agent Client Protocol), not raw PTY: every agent is a child
    process speaking ndJSON over stdio (`acpConnection.ts`, `agentProcess.ts`). `claude-code`
-   runs the bundled `claude-agent-acp` adapter (`out/electron/claude-agent-acp.js`) on
+   runs the bundled `claude-agent-acp` adapter (`packages/desktop/out/claude-agent-acp.js`) on
    Electron's Node via `ELECTRON_RUN_AS_NODE`; `codex`/`custom` run the user's binary.
 3. Session start: initialize → register the `agentforge` MCP server over ACP
    (`agentforgeTools.ts`, injected via `threadSessions.provideTools` at boot; only when the
@@ -128,7 +128,7 @@ still pulls a ~209MB `claude` into `node_modules` via its own arch-gated optiona
 We never use it — resolution goes through PATH — and `node_modules` is excluded from the
 packaged app, so it costs dev disk only.
 
-### Electron (`src/electron/`)
+### Electron (`packages/desktop/src/`)
 
 - `main.ts` — orchestration only. Order is load-bearing: `app.setName` → register the
   `app://` scheme as privileged → `resolveUserPath()` → `whenReady` →
@@ -144,7 +144,7 @@ packaged app, so it costs dev disk only.
 - `window.ts` — `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, CSP,
   and `setWindowOpenHandler` (agent-authored markdown links would otherwise open windows).
   Also `titleBarStyle: "hiddenInset"` + `titleBarOverlay` on macOS: the overlay is what
-  populates the `titlebar-area-*` CSS env vars that `.app-titlebar` (`src/frontend/index.css`)
+  populates the `titlebar-area-*` CSS env vars that `.app-titlebar` (`packages/ui/src/index.css`)
   reads to keep content clear of the traffic lights. The docs call `titleBarOverlay`
   Windows/Linux-only; that is stale, and it is verified working on macOS.
 - `windowState.ts` — window geometry remembered in `userData/window-state.json`. Saves
@@ -163,7 +163,7 @@ Production serves the built renderer over a **custom `app://` standard scheme**
 (`protocol.handle`), never `file://`. This is not cosmetic: `file://` yields an opaque
 origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. Dev loads `http://localhost:5173` (Vite).
 
-### Backend (`src/backend/`)
+### Backend (`packages/server/src/`)
 
 - `bootstrap.ts` — `startBackend({dataDir, send, pickDirectory})` → `{handlers, pty, shutdown}`.
   Runs the startup sequence (`initDb(dataDir)` → watch every project's refs → mark turns
@@ -211,7 +211,7 @@ origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. 
 - `services/GitWorktreeManager.ts` — `git` CLI wrapper: worktree create/remove, diff,
   working-tree snapshot/apply and rebase.
 
-### Frontend (`src/frontend/`)
+### Frontend (`packages/ui/src/`)
 
 - Single Zustand store (`store/store.ts`). No router, no React Query, no context.
 - Two panes: `projects/ProjectSidebar` (projects with their threads and documents, never
@@ -235,7 +235,7 @@ origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. 
 - `hooks/useForgeTerminal.ts` — xterm ↔ `bridge.pty.*`. Takes a bare session id.
 - The renderer touches **no** Node API. Keep it that way (`sandbox: true` depends on it).
 
-### Shared (`src/common/`)
+### Shared (`packages/common/src/`)
 
 - `types.ts` — single source of truth for domain types shared by both sides.
 - `ipc.ts` — **the IPC contract**: channel names, `SessionEvent`, `IpcMethods`,
@@ -244,7 +244,7 @@ origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. 
 
 ### TypeScript project references
 
-Four `tsconfig.json` files (`src/common`, `src/frontend`, `src/backend`, `src/electron`)
+Four `tsconfig.json` files (`packages/common`, `packages/ui`, `packages/server`, `packages/desktop`)
 linked via project references from the root. `npm run typecheck` checks all four.
 Backend and electron use `"types": ["node"]`.
 
@@ -252,7 +252,7 @@ Backend and electron use `"types": ["node"]`.
 
 - **Renderer UI follows `DESIGN.md`** (system font, 4px unit, themeable role tokens such as
   `bg-canvas`/`text-fg-muted`, shared `btn-*`/`field`/`PaneBar` building blocks). Themes live
-  in `src/frontend/theme/` (CSS variables, xterm palette, diff theme). Read it before adding or
+  in `packages/ui/src/theme/` (CSS variables, xterm palette, diff theme). Read it before adding or
   restyling a component. `scripts/check-design.ts`, run by `npm run check`, enforces its
   mechanical rules.
 - `index.ts` files must only contain barrel exports (`export * from "./module"`). All actual
@@ -262,7 +262,7 @@ Backend and electron use `"types": ["node"]`.
 
 ## IPC protocol
 
-Contract: `src/common/ipc.ts`. The renderer reaches it only through the preload bridge
+Contract: `packages/common/src/ipc.ts`. The renderer reaches it only through the preload bridge
 (`window.agentforge`).
 
 | Channel              | Direction     | Payload                                                  |

@@ -1,0 +1,6 @@
+{
+  "extends": "../../tsconfig.node.json",
+  "compilerOptions": { "outDir": "out/types" },
+  "references": [{ "path": "../common" }, { "path": "../server" }],
+  "include": ["src"]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "@agentforge/common",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Domain types and the client/server contract shared by every package.",
+  "type": "module",
+  "exports": {
+    "./*": "./src/*.ts"
+  }
+}

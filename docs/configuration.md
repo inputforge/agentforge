@@ -36,7 +36,7 @@ comments, integration config) in one SQLite database, `agentforge.db`, under Ele
 created on first run.
 
 On startup the backend creates the SQLite file if needed and runs migrations defined in
-`src/backend/db/migrations/`. Migrations are idempotent TypeScript functions tracked in a
+`packages/server/src/db/migrations/`. Migrations are idempotent TypeScript functions tracked in a
 `_migrations` table and applied in a transaction, so a failed or re-run migration is safe.
 
 ## Agents and tasks

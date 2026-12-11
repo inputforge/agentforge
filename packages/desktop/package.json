@@ -1,0 +1,30 @@
+{
+  "name": "@agentforge/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The AgentForge desktop app (Electron).",
+  "author": "InputForge",
+  "type": "module",
+  "main": "out/main.js",
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "dev:electron": "node scripts/build.ts && AGENTFORGE_DEV=1 electron .",
+    "dev:debug": "node scripts/build.ts && AGENTFORGE_DEV=1 electron . --remote-debugging-port=9333",
+    "dev:electron:clean": "node scripts/build.ts && env -i HOME=\"$HOME\" USER=\"$USER\" SHELL=\"$SHELL\" PATH=/usr/bin:/bin:/usr/sbin:/sbin AGENTFORGE_DEV=1 ../../node_modules/electron/dist/Electron.app/Contents/MacOS/Electron .",
+    "start": "electron .",
+    "package:dir": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --dir",
+    "package:mac": "electron-builder --mac"
+  },
+  "dependencies": {
+    "node-pty": "1.1.0"
+  },
+  "devDependencies": {
+    "@agentforge/common": "*",
+    "@agentforge/protocol": "*",
+    "@agentforge/server": "*",
+    "@agentforge/ui": "*",
+    "electron": "45.4.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2"
+  }
+}

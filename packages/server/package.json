@@ -1,0 +1,29 @@
+{
+  "name": "@agentforge/server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The AgentForge backend: runs agents, PTYs and git, headless or under the desktop app.",
+  "bin": {
+    "agentforge-server": "out/server.js"
+  },
+  "type": "module",
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "start": "node out/server.js"
+  },
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "^0.108.1",
+    "@agentclientprotocol/sdk": "^2.8.0",
+    "@agentforge/common": "*",
+    "@agentforge/protocol": "*",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "node-pty": "1.1.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

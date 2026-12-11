@@ -1,20 +1,9 @@
 {
   "files": [],
   "references": [
-    {
-      "path": "src/common"
-    },
-    {
-      "path": "src/frontend"
-    },
-    {
-      "path": "src/backend"
-    },
-    {
-      "path": "src/electron"
-    }
-  ],
-  "compilerOptions": {
-    "strictNullChecks": true
-  }
+    { "path": "packages/common" },
+    { "path": "packages/server" },
+    { "path": "packages/ui" },
+    { "path": "packages/desktop" }
+  ]
 }
