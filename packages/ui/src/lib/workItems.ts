@@ -1,10 +1,15 @@
+import { milestonesOf } from "./milestones";
 import type { InitiativeDecision, Task, Thread } from "../types";
-import { relativeTime } from "./relativeTime";
 import { assignmentStatusView } from "./threadStatus";
+
+/** The row's leading mark: a status dot, or a check for a finished turn. */
+export type WorkMark = "running" | "waiting" | "error" | "done" | "update";
 
 export interface WorkItem {
   thread: Thread;
-  label: string;
+  mark: WorkMark;
+  /** The state in words; finished turns go without. */
+  label?: string;
   color: string;
   detail?: string;
   progress?: string;
@@ -12,20 +17,30 @@ export interface WorkItem {
   assignmentId?: string;
   /** A question the coordinator is waiting on; the row expands to answer it. */
   decision?: InitiativeDecision;
+  /** A finished turn the user has not read. */
+  unread?: boolean;
 }
 
 export interface WorkQueueItems {
   needsYou: WorkItem[];
+  /** Open to-dos agents handed the user, newest first. */
+  userTasks: Task[];
   working: WorkItem[];
-  /** Idle threads to pick back up, newest first. */
-  recent: WorkItem[];
+  /** Idle threads, newest first: what agents finished. Unread ones are always listed. */
+  updates: WorkItem[];
 }
 
 interface AttentionItem extends WorkItem {
   priority: number;
 }
 
-const RECENT_LIMIT = 6;
+const UPDATES_LIMIT = 8;
+
+const ASSIGNMENT_MARK: Record<string, WorkMark> = {
+  blocked: "waiting",
+  failed: "error",
+  ready: "done",
+};
 
 function attentionItem(thread: Thread, coordinatorIds: Set<string>): AttentionItem | null {
   const assignment = thread.assignment;
@@ -40,6 +55,7 @@ function attentionItem(thread: Thread, coordinatorIds: Set<string>): AttentionIt
       coordinatorId: assignment.coordinatorId,
       detail: status.state === "failed" ? assignment.brief : assignment.report?.summary,
       label: status.label,
+      mark: ASSIGNMENT_MARK[status.state] ?? "waiting",
       priority: status.priority + 1,
       thread,
     };
@@ -52,16 +68,21 @@ function attentionItem(thread: Thread, coordinatorIds: Set<string>): AttentionIt
       decision: thread.initiative.decision,
       detail: thread.initiative.decision.question,
       label: "Decision needed",
+      mark: "waiting",
       priority: 0,
       thread,
     };
   }
-  if (thread.status === "error") {
-    return { color: "text-danger", coordinatorId, label: "Failed", priority: 1, thread };
-  }
-  return thread.unread
-    ? { color: "text-attention", coordinatorId, label: "New reply", priority: 4, thread }
+  return thread.status === "error"
+    ? { color: "text-danger", coordinatorId, label: "Failed", mark: "error", priority: 1, thread }
     : null;
+}
+
+function openUserTasks(threads: Thread[], tasksByThread: Record<string, Task[]>): Task[] {
+  return threads
+    .flatMap((thread) => tasksByThread[thread.id] ?? [])
+    .filter((task) => task.assignee === "user" && task.status !== "done")
+    .toSorted((a, b) => b.createdAt - a.createdAt);
 }
 
 /**
@@ -81,7 +102,7 @@ export function workQueueItems(
       .map((thread) => thread.assignment?.coordinatorId),
   );
   const initiativeItem = (thread: Thread) => {
-    const milestones = tasksByThread[thread.id] ?? [];
+    const milestones = milestonesOf(tasksByThread[thread.id] ?? []);
     const done = milestones.filter((task) => task.status === "done").length;
     const next =
       milestones.find((task) => task.status === "in_progress") ??
@@ -96,7 +117,7 @@ export function workQueueItems(
 
   const needsYou: AttentionItem[] = [];
   const working: WorkItem[] = [];
-  const recent: WorkItem[] = [];
+  const updates: WorkItem[] = [];
   for (const thread of threads) {
     const attention = attentionItem(thread, coordinatorIds);
     if (attention) {
@@ -110,14 +131,19 @@ export function workQueueItems(
     }
     const base = { thread, ...(thread.initiative ? initiativeItem(thread) : {}) };
     if (thread.status === "running" || coordinatorsWithRunningWorkers.has(thread.id)) {
-      working.push({ ...base, color: "text-running", label: "Working" });
+      working.push({ ...base, color: "text-running", label: "Working", mark: "running" });
     } else {
-      recent.push({ ...base, color: "text-fg-faint", label: relativeTime(thread.updatedAt) });
+      updates.push({ ...base, color: "text-fg-faint", mark: "update", unread: thread.unread });
     }
   }
   // oxlint-disable unicorn/no-array-sort -- The renderer targets ES2022 and these arrays are local.
   needsYou.sort((a, b) => a.priority - b.priority || b.thread.updatedAt - a.thread.updatedAt);
-  recent.sort((a, b) => b.thread.updatedAt - a.thread.updatedAt);
+  updates.sort((a, b) => b.thread.updatedAt - a.thread.updatedAt);
   // oxlint-enable unicorn/no-array-sort
-  return { needsYou, recent: recent.slice(0, RECENT_LIMIT), working };
+  return {
+    needsYou,
+    updates: updates.filter((item, index) => item.unread || index < UPDATES_LIMIT),
+    userTasks: openUserTasks(threads, tasksByThread),
+    working,
+  };
 }

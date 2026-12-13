@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { api } from "../../lib/api";
+import { isPageShortcut } from "../../lib/keyboard";
 import { useStore } from "../../store";
 import type { DecisionAnswer, InitiativeDecision } from "../../types";
 
@@ -8,10 +9,13 @@ export function DecisionCard({
   decision,
   threadId,
   inline = false,
+  shortcuts = false,
 }: {
   decision: InitiativeDecision;
   threadId: string;
   inline?: boolean;
+  /** Number keys pick options; for the one decision a page puts first. */
+  shortcuts?: boolean;
 }) {
   const queued = useStore(
     (s) => s.chats[threadId]?.queuedDecisionIds?.includes(decision.id) ?? false,
@@ -33,6 +37,23 @@ export function DecisionCard({
     }
   }
 
+  const { options } = decision;
+  const answerable = shortcuts && !queued && !sending;
+  useEffect(() => {
+    if (!answerable) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!isPageShortcut(event)) return;
+      const option = options[Number(event.key) - 1];
+      if (option) {
+        event.preventDefault();
+        void answer({ optionId: option.id });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- answer reads only stable ids.
+  }, [answerable, options]);
+
   return (
     <section
       className={
@@ -51,14 +72,19 @@ export function DecisionCard({
         <fieldset className="min-w-0 space-y-2" disabled={sending}>
           {decision.options.length > 0 && (
             <div className="flex flex-wrap gap-2">
-              {decision.options.map((option) => (
+              {options.map((option, index) => (
                 <button
                   key={option.id}
                   type="button"
                   className="btn-secondary h-auto min-h-6 max-w-full flex-col items-start gap-1 py-1 text-left wrap-break-word disabled:opacity-40"
                   onClick={() => void answer({ optionId: option.id })}
                 >
-                  <span>{option.label}</span>
+                  <span className="flex items-center gap-2">
+                    {shortcuts && index < 9 && (
+                      <kbd className="tag bg-hover font-sans text-fg-muted">{index + 1}</kbd>
+                    )}
+                    {option.label}
+                  </span>
                   {option.description && (
                     <span className="text-fg-faint">{option.description}</span>
                   )}

@@ -2,11 +2,10 @@ import { clsx } from "clsx";
 import { ArrowUpRight, FileDiff } from "lucide-react";
 import { useCallback } from "react";
 
+import { useMilestones } from "../../hooks/useMilestones";
 import { assignmentStatusView } from "../../lib/threadStatus";
 import { useStore } from "../../store";
 import type { Task, Thread } from "../../types";
-
-const NO_TASKS: Task[] = [];
 
 const milestoneStatus = {
   done: { label: "Done", color: "text-success" },
@@ -61,7 +60,7 @@ function AssignmentRow({ worker, milestone }: { worker: Thread; milestone?: Task
 export function InitiativeOverview({ coordinator }: { coordinator: Thread }) {
   const live = useStore((s) => s.threads);
   const archived = useStore((s) => s.archivedThreads);
-  const milestones = useStore((s) => s.tasksByThread[coordinator.id]) ?? NO_TASKS;
+  const milestones = useMilestones(coordinator.id);
   const initiative = coordinator.initiative;
   if (!initiative) {
     return null;

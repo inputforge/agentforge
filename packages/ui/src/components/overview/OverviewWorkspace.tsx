@@ -27,7 +27,7 @@ export function OverviewWorkspace({
     () => allThreads.filter((thread) => thread.projectId === projectId),
     [allThreads, projectId],
   );
-  const items = useWorkQueue(threads, projectId);
+  const items = useWorkQueue(threads);
   const selection = useStore((s) => s.dashboardCoordinators[projectId]);
   const selectedId = selection?.threadId;
   const selectCoordinator = useStore((s) => s.selectDashboardCoordinator);

@@ -1,20 +1,22 @@
 import { clsx } from "clsx";
 import { House } from "lucide-react";
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 
 import { useWorkQueue } from "../../hooks/useWorkQueue";
+import { isPageShortcut } from "../../lib/keyboard";
 import { useStore } from "../../store";
 import type { Project, Thread } from "../../types";
 import { PaneBar, PaneHeading, PaneTitle } from "../layout/PaneBar";
 import { NewThreadForm } from "../thread/NewThreadForm";
+import { FleetSummary } from "./FleetSummary";
 import { InitiativeHandoffs } from "./InitiativeHandoffs";
 import { WorkQueue } from "./WorkQueue";
 
 /**
- * Where work is triaged and started. The queue answers what needs you, what is working and
- * what to resume; the composer below it starts something new. With nothing in the queue the
- * composer is the page.
+ * The fleet: how much is waiting on you, a composer to start something, then the queue —
+ * what needs you, your tasks, what is in progress, what agents finished. With no threads the
+ * composer is the page. `c` focuses the composer.
  */
 export function HomeContent({ project }: { project?: Project }) {
   const projectId = project?.id;
@@ -26,8 +28,22 @@ export function HomeContent({ project }: { project?: Project }) {
     [allThreads, projectId],
   );
   const coordinators = useMemo(() => threads.filter((thread) => thread.initiative), [threads]);
-  const items = useWorkQueue(threads, projectId);
-  const idle = !items.needsYou.length && !items.working.length && !items.recent.length;
+  const items = useWorkQueue(threads);
+  const idle = threads.length === 0;
+  const composer = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "c" || !isPageShortcut(event)) return;
+      const field = composer.current?.querySelector("textarea");
+      if (field) {
+        event.preventDefault();
+        field.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const handleCreated = useCallback(
     (thread: Thread) => {
@@ -61,9 +77,18 @@ export function HomeContent({ project }: { project?: Project }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-      {!idle && (
-        <div className="min-h-40 flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-180 space-y-4 py-4">
+      <div className={clsx("mx-auto w-full max-w-180", idle && "my-auto py-8")}>
+        {!idle && <FleetSummary threads={threads} items={items} />}
+        <div ref={composer} className="px-4 pb-4">
+          <NewThreadForm
+            projectId={projectId}
+            lockProject={!!projectId}
+            showHeading={idle}
+            onCreated={handleCreated}
+          />
+        </div>
+        {!idle && (
+          <div className="space-y-4 pb-8">
             {coordinators.map((thread) => (
               <InitiativeHandoffs key={thread.id} coordinatorId={thread.id} />
             ))}
@@ -73,17 +98,7 @@ export function HomeContent({ project }: { project?: Project }) {
               onSelectCoordinator={handleCoordinator}
             />
           </div>
-        </div>
-      )}
-      <div
-        className={clsx("mx-auto w-full max-w-180 shrink-0 px-4", idle ? "my-auto py-8" : "pb-4")}
-      >
-        <NewThreadForm
-          projectId={projectId}
-          lockProject={!!projectId}
-          showHeading={idle}
-          onCreated={handleCreated}
-        />
+        )}
       </div>
     </div>
   );

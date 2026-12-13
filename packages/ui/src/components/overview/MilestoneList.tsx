@@ -4,10 +4,8 @@ import type { LucideIcon } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 
 import { unfinishedPrerequisites } from "@agentforge/common/milestones";
-import { useStore } from "../../store";
+import { useMilestones } from "../../hooks/useMilestones";
 import type { Task, TaskStatus, Thread } from "../../types";
-
-const NO_TASKS: Task[] = [];
 
 const STATUS: Record<TaskStatus, { icon: LucideIcon; color: string }> = {
   done: { color: "text-success", icon: CircleCheck },
@@ -80,7 +78,7 @@ export function MilestoneList({
   threads: Thread[];
   onOpenWorker: (workerId: string) => void;
 }) {
-  const tasks = useStore((s) => s.tasksByThread[coordinator.id] ?? NO_TASKS);
+  const tasks = useMilestones(coordinator.id);
   const [showDone, setShowDone] = useState(false);
   const toggleDone = useCallback(() => setShowDone((value) => !value), []);
   const workerByTask = useMemo(() => {

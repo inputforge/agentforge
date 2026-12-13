@@ -207,13 +207,18 @@ The app icon is `build/icon.svg` (the logo on a dark tile), rendered to `build/i
   tasks) and the content pane (`bg-canvas`).
 - The content pane is one of: Home, a project overview, a document, thread view, the
   new-thread form, or settings.
-- **Home** answers, in order: what needs you, what is working, what to resume, and what to
-  start. It is one `max-w-180` column: the work queue (`WorkQueue`: Needs you, Working,
-  Recent), then the composer (`NewThreadForm`) at the bottom, where a thread's composer is.
-  With nothing queued the composer is centred and is the page. Home never shows one
-  initiative's chat or milestones; opening an initiative goes to its project overview.
-- **Project overview** is Home scoped to the project (without Recent threads, which the
-  sidebar lists), until it has an initiative. Then the
+- **Home** is the fleet view. One `max-w-180` column: a headline saying how much is waiting
+  on you ("Nothing needs you" / "3 waiting on you", `text-xl`, the one place outside a
+  document `h1` that uses it) with count tags (running, failed, your tasks, done today;
+  zero counts are left out), then the composer (`NewThreadForm`), then the work queue
+  (`WorkQueue`): Waiting on you (decisions, failures, worker reports; three, then "Show
+  all"), Your tasks (to-dos agents handed you), In progress, Updates (finished turns,
+  unread in `fg-strong`). Every row is a status mark, the title, a meta line (state ·
+  project · agent, `text-xs`), the age and a chevron. The first decision opens in place and
+  its options take number keys; `c` focuses the composer. With no threads the composer is
+  centred and is the page. Home never shows one initiative's chat or milestones; opening
+  an initiative goes to its project overview.
+- **Project overview** is Home scoped to the project until it has an initiative. Then the
   queue, milestones and activity are on the left and the coordinator chat on the right.
 - Each pane owns its top edge with `PaneBar` → `PaneTitle` + `PaneActions`. It is the window
   drag region; there is no window-wide header. The sidebar's top edge is `.app-titlebar`
