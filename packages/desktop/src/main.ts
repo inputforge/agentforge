@@ -43,7 +43,6 @@ import {
 } from "@agentforge/common/ipc";
 import type { ServerEvent } from "@agentforge/common/rpc";
 import type { PromptAttachment, Thread } from "@agentforge/common/types";
-import { loadOrCreateIdentity } from "@agentforge/protocol";
 import { refreshBadge } from "./badge.ts";
 import { LocalServer } from "./localServer.ts";
 import { createLogger, logFilePath } from "./logger.ts";
@@ -52,6 +51,7 @@ import { notifyIfUnfocused } from "./osNotifications.ts";
 import { registerIpc } from "./registerIpc.ts";
 import { assertGit, resolveUserPath } from "./resolveUserPath.ts";
 import type { ServerConnection } from "./serverConnection.ts";
+import { keychainSecretBox } from "./secretBox.ts";
 import { ServerRegistry } from "./serverRegistry.ts";
 import {
   APP_ORIGIN,
@@ -313,7 +313,7 @@ async function pickAttachments(serverId: string): Promise<PromptAttachment[]> {
     if ((await stat(path)).size > MAX_ATTACHMENT_BYTES) {
       throw new Error(`${basename(path)} is larger than 25 MB.`);
     }
-    const data = (await readFile(path)).toString("base64");
+    const data = await readFile(path);
     // One at a time: each upload is a whole file in one message.
     // oxlint-disable-next-line no-await-in-loop
     uploads.push(
@@ -332,12 +332,11 @@ function requireServers(): ServerRegistry {
 
 function createServers(): ServerRegistry {
   const userData = app.getPath("userData");
-  const identity = loadOrCreateIdentity(join(userData, "client-identity.json"));
   let socketPath: string | null = null;
 
   const registry = new ServerRegistry(
     userData,
-    identity,
+    keychainSecretBox,
     () => {
       if (socketPath === null) {
         throw new Error("The local server has not started.");

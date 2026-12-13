@@ -751,39 +751,23 @@ export const projectStmts = {
 
 export interface DeviceRow {
   id: string;
-  publicKey: string;
+  /** base64url, 32 bytes: the device's TLS PSK. */
+  secret: string;
   name: string;
   pairedAt: number;
   lastSeenAt: number | null;
 }
 
 const DEVICE_COLS = `
-  id, public_key AS publicKey, name, paired_at AS pairedAt, last_seen_at AS lastSeenAt
+  id, secret, name, paired_at AS pairedAt, last_seen_at AS lastSeenAt
 `;
 
 export const deviceStmts = {
-  byPublicKey: (publicKey: string): DeviceRow | null => {
-    const row = q<DeviceRow>(`SELECT ${DEVICE_COLS} FROM paired_devices WHERE public_key = ?`).get(
-      publicKey,
-    );
+  byId: (id: string): DeviceRow | null => {
+    const row = q<DeviceRow>(`SELECT ${DEVICE_COLS} FROM paired_devices WHERE id = ?`).get(id);
     return row ? { ...row } : null;
   },
   delete: (id: string): boolean => q("DELETE FROM paired_devices WHERE id = ?").run(id).changes > 0,
-  insert: (device: DeviceRow): void => {
-    // Pairing again with the same key (a lost link, a reinstall with the same identity)
-    // renames the device instead of failing.
-    q(
-      `INSERT INTO paired_devices (id, public_key, name, paired_at, last_seen_at)
-       VALUES ($id, $publicKey, $name, $pairedAt, $lastSeenAt)
-       ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
-    ).run({
-      $id: device.id,
-      $lastSeenAt: device.lastSeenAt,
-      $name: device.name,
-      $pairedAt: device.pairedAt,
-      $publicKey: device.publicKey,
-    });
-  },
   list: (): DeviceRow[] =>
     q<DeviceRow>(`SELECT ${DEVICE_COLS} FROM paired_devices ORDER BY paired_at`)
       .all()
@@ -801,13 +785,39 @@ export const pairingTokenStmts = {
       expiresAt,
     );
   },
-  /** Deletes the token and returns its secret if it had not expired: one use, ever. */
-  redeem: (id: string, now: number): string | null =>
+  /** The secret of a live token, without using it up. */
+  peek: (id: string, now: number): string | null => {
+    const row = q<{ secret: string }>(
+      "SELECT secret FROM pairing_tokens WHERE id = ? AND expires_at > ?",
+    ).get(id, now);
+    return row?.secret ?? null;
+  },
+  /**
+   * Uses up a live token and records the device it paired, in one transaction: a token
+   * pairs one device, ever. `replaces` is a device the same client paired before.
+   */
+  redeem: (tokenId: string, now: number, device: DeviceRow, replaces: string | null): boolean =>
     inTransaction(() => {
-      const row = q<{ secret: string; expiresAt: number }>(
-        "SELECT secret, expires_at AS expiresAt FROM pairing_tokens WHERE id = ?",
-      ).get(id);
-      q("DELETE FROM pairing_tokens WHERE id = ? OR expires_at <= ?").run(id, now);
-      return row && row.expiresAt > now ? row.secret : null;
+      const row = q<{ expiresAt: number }>(
+        "SELECT expires_at AS expiresAt FROM pairing_tokens WHERE id = ?",
+      ).get(tokenId);
+      q("DELETE FROM pairing_tokens WHERE id = ? OR expires_at <= ?").run(tokenId, now);
+      if (!row || row.expiresAt <= now) {
+        return false;
+      }
+      if (replaces !== null) {
+        q("DELETE FROM paired_devices WHERE id = ?").run(replaces);
+      }
+      q(
+        `INSERT INTO paired_devices (id, secret, name, paired_at, last_seen_at)
+         VALUES ($id, $secret, $name, $pairedAt, $lastSeenAt)`,
+      ).run({
+        $id: device.id,
+        $lastSeenAt: device.lastSeenAt,
+        $name: device.name,
+        $pairedAt: device.pairedAt,
+        $secret: device.secret,
+      });
+      return true;
     }),
 };

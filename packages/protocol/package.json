@@ -2,10 +2,14 @@
   "name": "@agentforge/protocol",
   "version": "0.1.0",
   "private": true,
-  "description": "Wire protocol: framing, RPC, Noise encryption and device identities.",
+  "description": "Wire protocol: TLS-PSK transport, JSON-RPC, pairing and device secrets.",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./*": "./src/*.ts"
+  },
+  "dependencies": {
+    "@msgpack/msgpack": "^3.1.3",
+    "vscode-jsonrpc": "^10.0.2"
   }
 }

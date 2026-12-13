@@ -1,13 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { generateKeyPair } from "./noise.ts";
 import { createPairingToken, formatPairingLink, parsePairingLink } from "./pairing.ts";
 
 describe("pairing links", () => {
   const link = {
     host: "192.168.64.2",
     port: 7420,
-    serverKey: generateKeyPair().publicKey,
     token: createPairingToken(),
   };
   const text = formatPairingLink(link);

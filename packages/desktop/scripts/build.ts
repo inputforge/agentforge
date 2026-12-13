@@ -13,7 +13,7 @@ import { cp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { build, type BuildOptions } from "esbuild";
 
-import { buildServer } from "../../server/scripts/bundle.ts";
+import { buildServer, REQUIRE_SHIM } from "../../server/scripts/bundle.ts";
 
 const packageRoot = join(import.meta.dirname, "..");
 const repoRoot = join(packageRoot, "../..");
@@ -45,6 +45,7 @@ const shared = {
 const builds = await Promise.all([
   build({
     ...shared,
+    banner: { js: REQUIRE_SHIM },
     entryPoints: [join(packageRoot, "src/main.ts")],
     format: "esm",
     outfile: join(outDir, "main.js"),

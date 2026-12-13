@@ -45,7 +45,7 @@ export const LOCAL_SERVER_ID = "local";
 export type ServerStatus = "connecting" | "connected" | "disconnected";
 
 export interface ServerEntry {
-  /** `LOCAL_SERVER_ID`, or a remote server's key fingerprint. */
+  /** `LOCAL_SERVER_ID`, or the id a remote server reported when it paired. */
   id: string;
   name: string;
   kind: "local" | "remote";

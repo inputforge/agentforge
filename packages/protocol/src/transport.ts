@@ -1,75 +1,47 @@
 /**
- * Opening channels: the local socket, and Noise-secured TCP.
+ * Opening connections: the local socket, and TLS-PSK over TCP.
  *
- * A secure connection starts with one frame of `[mode][first handshake message]`:
+ * Remote connections are TLS 1.2 with ECDHE-PSK-CHACHA20-POLY1305 (RFC 7905) and no
+ * certificates: both ends prove they hold the same 256-bit secret, and ephemeral ECDHE
+ * gives forward secrecy. TLS 1.3 would be preferable, but Electron's BoringSSL has no
+ * TLS 1.3 external-PSK support, and the desktop app and its local server both run on it.
  *
- *   MODE_CONNECT  Noise_IK. The client is already paired; the server accepts it only if
- *                 its static key is in the paired-device list.
- *   MODE_PAIR     Noise_XXpsk3. The mode byte is followed by a pairing-token id, in the
- *                 clear, which selects the PSK: the token's secret. The client checks the server's
- *                 static key against the one in its pairing link, and the server adds the
- *                 client's key to its paired devices once the PSK checks out.
+ * The PSK identity, sent in the clear, says which secret the client holds:
  *
- * The mode and token id are part of the Noise prologue, so a man in the middle cannot
- * rewrite them.
- * Nothing the server parses before the handshake completes is more than a key and an id,
- * and an unknown device is dropped without a reply.
+ *   pair:<token id>    a one-time pairing link. The connection may only finish pairing.
+ *   device:<device id> a paired device's own secret, issued when it paired.
+ *
+ * An identity the server does not know fails the handshake, so nothing unauthenticated
+ * ever reaches the JSON-RPC layer.
  */
 
 import { chmodSync, unlinkSync } from "node:fs";
-import { connect, createServer, type Server, type Socket } from "node:net";
+import { connect, createServer as createNetServer, type Server, type Socket } from "node:net";
+import tls from "node:tls";
 
-import { type MessageChannel, plainChannel, secureChannel } from "./channel.ts";
-import { encodeFrame, FrameReader } from "./framing.ts";
-import type { Identity } from "./identity.ts";
-import { type HandshakeResult, HandshakeState, IK, MAX_NOISE_MESSAGE, XXpsk3 } from "./noise.ts";
-import { PAIRING_TOKEN_ID_BYTES, type PairingToken } from "./pairing.ts";
-
-const MODE_CONNECT = 1;
-const MODE_PAIR = 2;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const KEEPALIVE_MS = 15_000;
-const MAX_DEVICE_NAME = 200;
-/**
- * XX ends on the client's message, so the client would otherwise consider itself paired
- * before the server has checked the PSK. The server's first transport message confirms it.
- */
-const PAIRED_ACK = Buffer.from("agentforge/paired", "ascii");
 
-function prologue(mode: number, tokenId: Buffer = Buffer.alloc(0)): Buffer {
-  return Buffer.concat([Buffer.from("agentforge/1", "ascii"), Buffer.from([mode]), tokenId]);
+const TLS_OPTIONS = {
+  ciphers: "ECDHE-PSK-CHACHA20-POLY1305",
+  maxVersion: "TLSv1.2",
+  minVersion: "TLSv1.2",
+} as const satisfies tls.SecureContextOptions;
+
+export type PeerIdentity = { kind: "pair"; tokenId: string } | { kind: "device"; deviceId: string };
+
+export function formatIdentity(identity: PeerIdentity): string {
+  return identity.kind === "pair" ? `pair:${identity.tokenId}` : `device:${identity.deviceId}`;
 }
 
-/** Destroys the socket if `work` takes longer than a handshake should. */
-async function withDeadline<T>(socket: Socket, work: Promise<T>): Promise<T> {
-  const timer = setTimeout(() => {
-    socket.destroy(new Error("handshake timed out"));
-  }, HANDSHAKE_TIMEOUT_MS);
-  try {
-    return await work;
-  } finally {
-    clearTimeout(timer);
+export function parseIdentity(text: string): PeerIdentity | null {
+  const match = /^(pair|device):([a-z0-9]{1,64})$/u.exec(text);
+  if (match === null) {
+    return null;
   }
-}
-
-function openSocket(host: string, port: number): Promise<Socket> {
-  return new Promise((resolve, reject) => {
-    const socket = connect({ host, port });
-    const timer = setTimeout(() => {
-      socket.destroy(new Error(`could not reach ${host}:${port}`));
-    }, HANDSHAKE_TIMEOUT_MS);
-    socket.once("connect", () => {
-      clearTimeout(timer);
-      socket.off("error", reject);
-      socket.setNoDelay(true);
-      socket.setKeepAlive(true, KEEPALIVE_MS);
-      resolve(socket);
-    });
-    socket.once("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-  });
+  return match[1] === "pair"
+    ? { kind: "pair", tokenId: match[2] }
+    : { deviceId: match[2], kind: "device" };
 }
 
 // ─── Client ───────────────────────────────────────────────────────────────────
@@ -77,98 +49,63 @@ function openSocket(host: string, port: number): Promise<Socket> {
 export interface ConnectOptions {
   host: string;
   port: number;
-  identity: Identity;
-  /** The server's static public key, pinned at pairing. */
-  serverKey: Buffer;
+  identity: PeerIdentity;
+  /** The 32-byte secret that identity names. */
+  secret: Buffer;
 }
 
-export interface PairOptions extends ConnectOptions {
-  token: PairingToken;
-  /** Shown in the server's paired-device list. */
-  deviceName: string;
-}
-
-async function clientHandshake(
-  socket: Socket,
-  reader: FrameReader,
-  options: ConnectOptions | PairOptions,
-): Promise<HandshakeResult> {
-  if (!("token" in options)) {
-    const handshake = new HandshakeState({
-      initiator: true,
-      pattern: IK,
-      prologue: prologue(MODE_CONNECT),
-      remoteStatic: options.serverKey,
-      staticKey: options.identity.keyPair,
+/** Opens a TLS-PSK connection. Rejects if the server does not accept the secret. */
+export function connectSecure(options: ConnectOptions): Promise<tls.TLSSocket> {
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({
+      ...TLS_OPTIONS,
+      // There is no certificate; the PSK authenticates the server too.
+      checkServerIdentity: () => undefined,
+      host: options.host,
+      port: options.port,
+      pskCallback: () => ({ identity: formatIdentity(options.identity), psk: options.secret }),
     });
-    const first = handshake.writeMessage();
-    socket.write(encodeFrame(Buffer.concat([Buffer.from([MODE_CONNECT]), first]), 2));
-    handshake.readMessage(await reader.next());
-    return handshake.complete();
-  }
-
-  const handshake = new HandshakeState({
-    initiator: true,
-    pattern: XXpsk3,
-    prologue: prologue(MODE_PAIR, options.token.id),
-    psk: options.token.secret,
-    staticKey: options.identity.keyPair,
-  });
-  const first = handshake.writeMessage();
-  socket.write(encodeFrame(Buffer.concat([Buffer.from([MODE_PAIR]), options.token.id, first]), 2));
-  handshake.readMessage(await reader.next());
-  // Message 2 carried the server's static key. It must be the one the link vouched for,
-  // or this is someone else's server and nothing more may be sent to it.
-  const third = handshake.writeMessage(Buffer.from(options.deviceName.slice(0, MAX_DEVICE_NAME)));
-  const result = handshake.complete();
-  if (!result.remoteStatic.equals(options.serverKey)) {
-    throw new Error("The server's key does not match the pairing link.");
-  }
-  socket.write(encodeFrame(third, 2));
-  if (!result.receive.decrypt(await reader.next()).equals(PAIRED_ACK)) {
-    throw new Error("The server did not confirm the pairing.");
-  }
-  return result;
-}
-
-async function openSecure(options: ConnectOptions | PairOptions): Promise<MessageChannel> {
-  const socket = await openSocket(options.host, options.port);
-  const reader = new FrameReader(socket, 2, MAX_NOISE_MESSAGE);
-  try {
-    const keys = await withDeadline(socket, clientHandshake(socket, reader, options));
-    return secureChannel(socket, reader, keys);
-  } catch (error) {
-    socket.destroy();
-    // A server that does not know this device closes without a word, which the reader
-    // reports as a closed connection mid-handshake.
-    if (error instanceof Error && error.message === "connection closed") {
-      throw new Error(
-        !("token" in options)
-          ? "The server refused this device. It may have been unpaired."
-          : "The server refused the pairing link. It may have expired or been used.",
-        { cause: error },
-      );
+    const timer = setTimeout(() => {
+      socket.destroy(new Error(`could not reach ${options.host}:${options.port}`));
+    }, HANDSHAKE_TIMEOUT_MS);
+    socket.once("secureConnect", () => {
+      clearTimeout(timer);
+      socket.off("error", fail);
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, KEEPALIVE_MS);
+      resolve(socket);
+    });
+    function fail(error: Error): void {
+      clearTimeout(timer);
+      socket.destroy();
+      reject(describeRefusal(error, options.identity));
     }
-    throw error;
+    socket.once("error", fail);
+  });
+}
+
+/** A PSK mismatch surfaces as an alert or a reset; say what it means for this identity. */
+function describeRefusal(error: Error, identity: PeerIdentity): Error {
+  const code = (error as NodeJS.ErrnoException).code ?? "";
+  const refused =
+    /ALERT|ECONNRESET|EPIPE/u.test(code) || /alert|socket disconnected/iu.test(error.message);
+  if (!refused) {
+    return error;
   }
+  return new Error(
+    identity.kind === "pair"
+      ? "The server refused the pairing link. It may have expired or been used."
+      : "The server refused this device. It may have been unpaired.",
+    { cause: error },
+  );
 }
 
-/** Connects as an already-paired device. */
-export function connectSecure(options: ConnectOptions): Promise<MessageChannel> {
-  return openSecure(options);
-}
-
-/** Pairs this device using a link's token, and returns the session it opened. */
-export function pairSecure(options: PairOptions): Promise<MessageChannel> {
-  return openSecure(options);
-}
-
-export function connectLocal(path: string): Promise<MessageChannel> {
+export function connectLocal(path: string): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const socket = connect({ path });
     socket.once("connect", () => {
       socket.off("error", reject);
-      resolve(plainChannel(socket));
+      resolve(socket);
     });
     socket.once("error", reject);
   });
@@ -176,94 +113,47 @@ export function connectLocal(path: string): Promise<MessageChannel> {
 
 // ─── Server ───────────────────────────────────────────────────────────────────
 
-export interface SecureServerAuth {
-  identity: Identity;
-  isPaired(publicKey: Buffer): boolean;
-  /** The secret for a pairing token, consumed by this call; null if unknown or expired. */
-  redeemPairingToken(id: Buffer): Buffer | null;
-  onPaired(publicKey: Buffer, deviceName: string): void;
-}
-
-async function serverHandshake(
-  reader: FrameReader,
-  socket: Socket,
-  auth: SecureServerAuth,
-): Promise<HandshakeResult> {
-  const first = await reader.next();
-  const mode = first[0];
-  const message = first.subarray(1);
-
-  if (mode === MODE_CONNECT) {
-    const handshake = new HandshakeState({
-      initiator: false,
-      pattern: IK,
-      prologue: prologue(MODE_CONNECT),
-      staticKey: auth.identity.keyPair,
-    });
-    handshake.readMessage(message);
-    // IK reveals the client's static key in message 1; refuse before answering.
-    const clientKey = handshake.remoteStaticKey();
-    if (clientKey === null || !auth.isPaired(clientKey)) {
-      throw new Error("unpaired device");
-    }
-    socket.write(encodeFrame(handshake.writeMessage(), 2));
-    return handshake.complete();
-  }
-
-  if (mode === MODE_PAIR) {
-    if (message.length < PAIRING_TOKEN_ID_BYTES) {
-      throw new Error("malformed pairing request");
-    }
-    const tokenId = message.subarray(0, PAIRING_TOKEN_ID_BYTES);
-    const secret = auth.redeemPairingToken(tokenId);
-    if (secret === null) {
-      throw new Error("unknown or expired pairing token");
-    }
-    const handshake = new HandshakeState({
-      initiator: false,
-      pattern: XXpsk3,
-      prologue: prologue(MODE_PAIR, tokenId),
-      psk: secret,
-      staticKey: auth.identity.keyPair,
-    });
-    handshake.readMessage(message.subarray(PAIRING_TOKEN_ID_BYTES));
-    socket.write(encodeFrame(handshake.writeMessage(), 2));
-    const deviceName = handshake.readMessage(await reader.next()).toString("utf8");
-    const result = handshake.complete();
-    auth.onPaired(result.remoteStatic, deviceName.slice(0, MAX_DEVICE_NAME) || "Unnamed device");
-    socket.write(encodeFrame(result.send.encrypt(PAIRED_ACK), 2));
-    return result;
-  }
-
-  throw new Error("unknown connection mode");
-}
-
 export interface ListenOptions {
   host: string;
   port: number;
 }
 
-/** Accepts Noise-secured connections. Failed handshakes are reported, then dropped. */
-export function listenSecure(
-  options: ListenOptions,
-  auth: SecureServerAuth,
-  onChannel: (channel: MessageChannel) => void,
-  onRejected: (error: Error, address: string | undefined) => void,
-): Promise<Server> {
-  const server = createServer((socket) => {
-    socket.setNoDelay(true);
-    socket.setKeepAlive(true, KEEPALIVE_MS);
-    socket.on("error", () => {
-      // Surfaced through the handshake or the channel; without a listener it would throw.
-    });
-    const reader = new FrameReader(socket, 2, MAX_NOISE_MESSAGE);
-    withDeadline(socket, serverHandshake(reader, socket, auth)).then(
-      (keys) => onChannel(secureChannel(socket, reader, keys)),
-      (error: Error) => {
-        onRejected(error, socket.remoteAddress);
-        socket.destroy();
+export interface SecureListener {
+  /** The secret for an identity, or null to refuse it. */
+  secretFor(identity: PeerIdentity): Buffer | null;
+  onConnection(socket: tls.TLSSocket, identity: PeerIdentity): void;
+  onRejected(error: Error, address: string | undefined): void;
+}
+
+/** Accepts TLS-PSK connections. A failed handshake is reported, then dropped. */
+export function listenSecure(options: ListenOptions, listener: SecureListener): Promise<Server> {
+  const identities = new WeakMap<tls.TLSSocket, PeerIdentity>();
+  const server = tls.createServer(
+    {
+      ...TLS_OPTIONS,
+      handshakeTimeout: HANDSHAKE_TIMEOUT_MS,
+      pskCallback: (socket, text) => {
+        const identity = parseIdentity(text);
+        const secret = identity === null ? null : listener.secretFor(identity);
+        if (identity !== null && secret !== null) {
+          identities.set(socket, identity);
+        }
+        return secret;
       },
-    );
+    },
+    (socket) => {
+      const identity = identities.get(socket);
+      if (identity === undefined) {
+        socket.destroy();
+        return;
+      }
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, KEEPALIVE_MS);
+      listener.onConnection(socket, identity);
+    },
+  );
+  server.on("tlsClientError", (error, socket) => {
+    listener.onRejected(error, socket.remoteAddress);
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -282,12 +172,12 @@ export function listenSecure(
  */
 export async function listenLocal(
   path: string,
-  onChannel: (channel: MessageChannel) => void,
+  onConnection: (socket: Socket) => void,
 ): Promise<Server> {
   if (process.platform !== "win32") {
     const live = await connectLocal(path).then(
-      (channel) => {
-        channel.close();
+      (socket) => {
+        socket.destroy();
         return true;
       },
       () => false,
@@ -304,12 +194,7 @@ export async function listenLocal(
     }
   }
 
-  const server = createServer((socket) => {
-    socket.on("error", () => {
-      // Reported through the channel's close.
-    });
-    onChannel(plainChannel(socket));
-  });
+  const server = createNetServer(onConnection);
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     // The umask covers the window between bind and chmod.

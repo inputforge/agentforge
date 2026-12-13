@@ -2,7 +2,7 @@
  * The contract between a client (the desktop app's main process) and a server.
  *
  * A server runs agents, PTYs and git for the projects on its machine. Clients reach it over
- * a local socket or, from another machine, over a Noise-secured connection
+ * a local socket or, from another machine, over TLS-PSK, speaking JSON-RPC 2.0
  * (`@agentforge/protocol`). Both ends check method names and argument shapes against this
  * file. The renderer never talks to a server directly: see `ipc.ts`.
  */
@@ -82,7 +82,7 @@ export interface MoveToWorktreeOptions {
 
 /** What a server says about itself. */
 export interface ServerInfo {
-  /** Fingerprint of the server's public key; stable for the life of its data directory. */
+  /** Random, created with the data directory and stable for its life. */
   id: string;
   name: string;
   version: string;
@@ -101,7 +101,7 @@ export interface RemoteAccess {
 }
 
 export interface PairedDevice {
-  /** Fingerprint of the device's public key. */
+  /** Issued when the device paired; a new pairing issues a new one. */
   id: string;
   name: string;
   pairedAt: number;
@@ -137,8 +137,8 @@ export interface ServerMethods {
     agentType: AgentType,
     customCommand?: string,
   ) => AgentConfigOption[] | null;
-  /** Stores a file on the server so a prompt can attach it. `data` is base64. */
-  "attachments.upload": (name: string, data: string) => PromptAttachment;
+  /** Stores a file on the server so a prompt can attach it. */
+  "attachments.upload": (name: string, data: Uint8Array) => PromptAttachment;
   "initiatives.handoffs": (coordinatorId: string, recipientId?: string) => InitiativeActivity[];
   "initiatives.acknowledgeHandoff": (activityId: number) => void;
   "initiatives.activity": (coordinatorId: string, before?: number) => InitiativeActivityPage;

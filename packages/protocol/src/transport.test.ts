@@ -1,213 +1,101 @@
-import type { AddressInfo, Server } from "node:net";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import type { Server } from "node:net";
+import type { TLSSocket } from "node:tls";
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { MessageChannel } from "./channel.ts";
-import { type Identity, fingerprint } from "./identity.ts";
-import { generateKeyPair } from "./noise.ts";
-import { createPairingToken, type PairingToken } from "./pairing.ts";
-import { connectLocal, connectSecure, listenLocal, listenSecure, pairSecure } from "./transport.ts";
-
-const identity = (): Identity => {
-  const keyPair = generateKeyPair();
-  return { id: fingerprint(keyPair.publicKey), keyPair };
-};
-
-const nextMessage = (channel: MessageChannel) =>
-  new Promise<unknown>((resolve) => channel.onMessage(resolve));
-
-interface Harness {
-  server: Server;
-  port: number;
-  serverIdentity: Identity;
-  paired: Map<string, string>;
-  tokens: Map<string, PairingToken>;
-  accepted: MessageChannel[];
-  rejected: string[];
-}
+import { argsOf, openRpc } from "./rpc.ts";
+import { RpcClient } from "./rpcClient.ts";
+import { newId, newSecret } from "./secrets.ts";
+import { connectSecure, listenSecure, type PeerIdentity } from "./transport.ts";
 
 const servers: Server[] = [];
-const channels: MessageChannel[] = [];
+const sockets: TLSSocket[] = [];
 
 afterEach(() => {
-  for (const channel of channels.splice(0)) {
-    channel.close();
+  for (const socket of sockets.splice(0)) {
+    socket.destroy();
   }
   for (const server of servers.splice(0)) {
     server.close();
   }
 });
 
-async function startServer(): Promise<Harness> {
-  const serverIdentity = identity();
-  const paired = new Map<string, string>();
-  const tokens = new Map<string, PairingToken>();
-  const accepted: MessageChannel[] = [];
+const deviceId = newId();
+const deviceSecret = newSecret();
+
+async function serve() {
+  const accepted: PeerIdentity[] = [];
   const rejected: string[] = [];
   const server = await listenSecure(
     { host: "127.0.0.1", port: 0 },
     {
-      identity: serverIdentity,
-      isPaired: (key) => paired.has(key.toString("hex")),
-      onPaired: (key, name) => paired.set(key.toString("hex"), name),
-      redeemPairingToken: (id) => {
-        const token = tokens.get(id.toString("hex"));
-        tokens.delete(id.toString("hex"));
-        return token?.secret ?? null;
+      onConnection: (socket, identity) => {
+        accepted.push(identity);
+        const rpc = openRpc(socket);
+        rpc.onRequest((method, params) => ({ args: argsOf(params), method }));
       },
+      onRejected: (error) => rejected.push(error.message),
+      secretFor: (identity) =>
+        identity.kind === "device" && identity.deviceId === deviceId ? deviceSecret : null,
     },
-    (channel) => {
-      accepted.push(channel);
-      channels.push(channel);
-      // Echo, so a test can see a round trip through both cipher states.
-      channel.onMessage((message) => channel.send(message));
-    },
-    (error) => rejected.push(error.message),
   );
   servers.push(server);
-  return {
-    accepted,
-    paired,
-    port: (server.address() as AddressInfo).port,
-    rejected,
-    server,
-    serverIdentity,
-    tokens,
-  };
+  const address = server.address();
+  const port = typeof address === "object" && address !== null ? address.port : 0;
+  return { accepted, port, rejected };
 }
 
-function invite(harness: Harness): PairingToken {
-  const token = createPairingToken();
-  harness.tokens.set(token.id.toString("hex"), token);
-  return token;
-}
-
-describe("secure transport", () => {
-  it("pairs, then reconnects with the pinned keys", async () => {
-    const harness = await startServer();
-    const client = identity();
-    const options = {
+describe("TLS-PSK transport", () => {
+  it("carries JSON-RPC calls for a device holding the right secret", async () => {
+    const { accepted, port } = await serve();
+    const socket = await connectSecure({
       host: "127.0.0.1",
-      identity: client,
-      port: harness.port,
-      serverKey: harness.serverIdentity.keyPair.publicKey,
+      identity: { deviceId, kind: "device" },
+      port,
+      secret: deviceSecret,
+    });
+    sockets.push(socket);
+    expect(socket.getProtocol()).toBe("TLSv1.2");
+    expect(socket.getCipher().name).toBe("ECDHE-PSK-CHACHA20-POLY1305");
+
+    const client = new RpcClient(
+      socket,
+      { onClose() {}, onEvent() {}, onPtyData() {}, onPtyExit() {} },
+      { heartbeat: false },
+    );
+    await expect(client.call("projects.update", ["p1", { name: "x" }, undefined])).resolves.toEqual(
+      { args: ["p1", { name: "x" }], method: "projects.update" },
+    );
+    expect(accepted).toEqual([{ deviceId, kind: "device" }]);
+
+    const bytes = new Uint8Array([0, 1, 254, 255]);
+    const echoed = (await client.call("attachments.upload", [
+      { data: bytes, name: undefined },
+    ])) as {
+      args: [Record<string, unknown>];
     };
-
-    const pairing = await pairSecure({ ...options, deviceName: "laptop", token: invite(harness) });
-    channels.push(pairing);
-    expect(harness.paired.get(client.keyPair.publicKey.toString("hex"))).toBe("laptop");
-    pairing.send({ hello: "pair" });
-    expect(await nextMessage(pairing)).toEqual({ hello: "pair" });
-
-    const session = await connectSecure(options);
-    channels.push(session);
-    expect(session.peerKey?.equals(harness.serverIdentity.keyPair.publicKey)).toBe(true);
-    expect(harness.accepted.at(-1)?.peerKey?.equals(client.keyPair.publicKey)).toBe(true);
-    session.send({ hello: "again" });
-    expect(await nextMessage(session)).toEqual({ hello: "again" });
+    expect(Object.keys(echoed.args[0])).toEqual(["data"]);
+    expect(echoed.args[0].data).toBeInstanceOf(Uint8Array);
+    expect([...(echoed.args[0].data as Uint8Array)]).toEqual([...bytes]);
   });
 
-  it("refuses a device that never paired", async () => {
-    const harness = await startServer();
+  it("refuses a wrong secret and an unknown identity before any RPC", async () => {
+    const { accepted, port } = await serve();
     await expect(
       connectSecure({
         host: "127.0.0.1",
-        identity: identity(),
-        port: harness.port,
-        serverKey: harness.serverIdentity.keyPair.publicKey,
+        identity: { deviceId, kind: "device" },
+        port,
+        secret: newSecret(),
       }),
     ).rejects.toThrow("refused this device");
-    expect(harness.rejected).toEqual(["unpaired device"]);
-  });
-
-  it("burns a pairing token on first use", async () => {
-    const harness = await startServer();
-    const token = invite(harness);
-    const options = {
-      deviceName: "a",
-      host: "127.0.0.1",
-      port: harness.port,
-      serverKey: harness.serverIdentity.keyPair.publicKey,
-      token,
-    };
-    channels.push(await pairSecure({ ...options, identity: identity() }));
-    await expect(pairSecure({ ...options, identity: identity() })).rejects.toThrow(
-      "refused the pairing link",
-    );
-  });
-
-  it("refuses to pair when the token secret is wrong", async () => {
-    const harness = await startServer();
-    const token = invite(harness);
-    const client = identity();
     await expect(
-      pairSecure({
-        deviceName: "a",
+      connectSecure({
         host: "127.0.0.1",
-        identity: client,
-        port: harness.port,
-        serverKey: harness.serverIdentity.keyPair.publicKey,
-        token: { id: token.id, secret: Buffer.alloc(32) },
+        identity: { kind: "pair", tokenId: "0011223344556677" },
+        port,
+        secret: newSecret(),
       }),
-    ).rejects.toThrow();
-    expect(harness.paired.size).toBe(0);
-  });
-
-  it("refuses a server whose key differs from the link", async () => {
-    const harness = await startServer();
-    await expect(
-      pairSecure({
-        deviceName: "a",
-        host: "127.0.0.1",
-        identity: identity(),
-        port: harness.port,
-        serverKey: generateKeyPair().publicKey,
-        token: invite(harness),
-      }),
-    ).rejects.toThrow("does not match the pairing link");
-    expect(harness.paired.size).toBe(0);
-  });
-
-  it("carries messages larger than one Noise frame", async () => {
-    const harness = await startServer();
-    const client = identity();
-    const channel = await pairSecure({
-      deviceName: "a",
-      host: "127.0.0.1",
-      identity: client,
-      port: harness.port,
-      serverKey: harness.serverIdentity.keyPair.publicKey,
-      token: invite(harness),
-    });
-    channels.push(channel);
-    const big = { blob: "x".repeat(300_000) };
-    channel.send(big);
-    expect(await nextMessage(channel)).toEqual(big);
-  });
-});
-
-describe("local transport", () => {
-  it("serves a user-only socket and refuses to start twice", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "af-sock-"));
-    const path = join(dir, "s.sock");
-    try {
-      const server = await listenLocal(path, (channel) => {
-        channels.push(channel);
-        channel.onMessage((message) => channel.send(message));
-      });
-      servers.push(server);
-      expect(statSync(path).mode & 0o777).toBe(0o600);
-
-      const channel = await connectLocal(path);
-      channels.push(channel);
-      channel.send({ n: 1 });
-      expect(await nextMessage(channel)).toEqual({ n: 1 });
-
-      await expect(listenLocal(path, () => {})).rejects.toThrow("already running");
-    } finally {
-      rmSync(dir, { force: true, recursive: true });
-    }
+    ).rejects.toThrow("refused the pairing link");
+    expect(accepted).toEqual([]);
   });
 });

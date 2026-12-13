@@ -1,43 +1,45 @@
 /**
  * Pairing links: everything a new device needs to reach a server and prove it was invited.
  *
- *   agentforge://pair?host=<host>&port=<port>&key=<server public key>&token=<id+secret>
+ *   agentforge://pair?host=<host>&port=<port>&token=<id+secret>
  *
- * The server key lets the client authenticate the server during pairing (no trust on first
- * use). The token's secret is the Noise PSK; its id tells the server which PSK to use and
- * travels in the clear. Anyone holding the link can pair once, before it expires: it is a
- * credential and must be shared like one.
+ * The token's secret is the TLS PSK for one pairing connection, and its id is the PSK
+ * identity that selects it. Completing that handshake proves the server holds the same
+ * secret, so the link authenticates the server as well. Anyone holding the link can pair
+ * once, before it expires: it is a credential and must be shared like one.
  */
 
 import { randomBytes } from "node:crypto";
-
-import { decodeKey, encodeKey } from "./identity.ts";
 
 export const PAIRING_TOKEN_ID_BYTES = 8;
 export const PAIRING_SECRET_BYTES = 32;
 
 export interface PairingToken {
-  id: Buffer;
+  /** Lowercase hex, so it is a valid PSK identity. */
+  id: string;
   secret: Buffer;
 }
 
 export interface PairingLink {
   host: string;
   port: number;
-  serverKey: Buffer;
   token: PairingToken;
 }
 
 export function createPairingToken(): PairingToken {
-  return { id: randomBytes(PAIRING_TOKEN_ID_BYTES), secret: randomBytes(PAIRING_SECRET_BYTES) };
+  return {
+    id: randomBytes(PAIRING_TOKEN_ID_BYTES).toString("hex"),
+    secret: randomBytes(PAIRING_SECRET_BYTES),
+  };
 }
 
 export function formatPairingLink(link: PairingLink): string {
   const params = new URLSearchParams({
     host: link.host,
-    key: encodeKey(link.serverKey),
     port: String(link.port),
-    token: Buffer.concat([link.token.id, link.token.secret]).toString("base64url"),
+    token: Buffer.concat([Buffer.from(link.token.id, "hex"), link.token.secret]).toString(
+      "base64url",
+    ),
   });
   return `agentforge://pair?${params.toString()}`;
 }
@@ -54,14 +56,10 @@ export function parsePairingLink(text: string): PairingLink {
   } catch {
     throw new Error("Not a pairing link.");
   }
-  if (url.protocol !== "agentforge:" || url.hostname !== "pair") {
-    throw new Error("Not a pairing link.");
-  }
   const host = url.searchParams.get("host");
   const port = Number(url.searchParams.get("port"));
-  const key = url.searchParams.get("key");
   const token = Buffer.from(url.searchParams.get("token") ?? "", "base64url");
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !key) {
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("The pairing link is incomplete.");
   }
   if (token.length !== PAIRING_TOKEN_ID_BYTES + PAIRING_SECRET_BYTES) {
@@ -70,9 +68,8 @@ export function parsePairingLink(text: string): PairingLink {
   return {
     host,
     port,
-    serverKey: decodeKey(key),
     token: {
-      id: token.subarray(0, PAIRING_TOKEN_ID_BYTES),
+      id: token.subarray(0, PAIRING_TOKEN_ID_BYTES).toString("hex"),
       secret: token.subarray(PAIRING_TOKEN_ID_BYTES),
     },
   };

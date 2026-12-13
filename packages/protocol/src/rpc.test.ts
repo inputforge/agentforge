@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { trimOmitted } from "./rpcClient.ts";
+import { trimOmitted } from "./rpc.ts";
 
 describe("trimOmitted", () => {
   it("drops trailing undefined so omitted optionals stay absent after JSON", () => {

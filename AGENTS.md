@@ -56,7 +56,7 @@ Package manager: **npm** with workspaces. Add a dependency to the package that u
 | Package             | Role                                                                                  |
 | ------------------- | ------------------------------------------------------------------------------------- |
 | `packages/common`   | Domain types, the server RPC contract (`rpc.ts`), the desktop IPC contract (`ipc.ts`) |
-| `packages/protocol` | The wire: Noise handshakes, framing, encrypted channels, pairing, RPC client          |
+| `packages/protocol` | The wire: TLS-PSK transport, JSON-RPC 2.0 (MessagePack), pairing, RPC client          |
 | `packages/server`   | `agentforge-server`: projects, threads, agents, git, SQLite                           |
 | `packages/ui`       | The React renderer                                                                    |
 | `packages/desktop`  | Electron main/preload: spawns the local server, routes to every server                |
@@ -70,7 +70,7 @@ AgentForge is a **client and any number of servers**. There is no HTTP and no We
 
 - **Server** (`agentforge-server`) owns projects, threads, agents and the database. It
   listens on a local socket (`<dataDir>/server.sock`, mode 0600; a named pipe on Windows)
-  and, when remote access is on, on TCP. TCP is end-to-end encrypted with Noise (see
+  and, when remote access is on, on TCP. TCP is TLS with pre-shared keys (see
   "Wire protocol").
 - **Desktop** (Electron main) always spawns a local server as a child process
   (`localServer.ts`: Electron's own Node via `ELECTRON_RUN_AS_NODE`, reporting ready over
@@ -175,8 +175,9 @@ packaged app, so it costs dev disk only.
 - `serverConnection.ts` — one connection to one server: reconnect with backoff (capped at
   30s), heartbeat for remotes, PTY subscriptions re-established after a reconnect.
 - `serverRegistry.ts` — the local server plus remotes remembered in
-  `userData/servers.json` (address and pinned public key). `pair(link)` runs the pairing
-  handshake and stores the server. The client's own key is `userData/client-identity.json`.
+  `userData/servers.json` (address, device id, and the device secret sealed with
+  `safeStorage` via `secretBox.ts`). `pair(link)` trades the link for device credentials
+  and stores the server.
 - `preload.ts` — exposes exactly one object via `contextBridge` (`AgentForgeBridge`).
   No raw `ipcRenderer`, no Node.
 - `registerIpc.ts` / `ipcEnvelope.ts` — IPC dispatch (server calls carry a `serverId`;
@@ -346,24 +347,27 @@ Contract: `packages/common/src/ipc.ts`. The renderer reaches it only through the
 
 ## Wire protocol (client ↔ server)
 
-`packages/protocol`. Messages are JSON (`messages.ts`: `call`/`reply`/`event`/`pty.*`/
-`ping`/`pong`), framed by length.
+`packages/protocol`. **JSON-RPC 2.0** (vscode-jsonrpc) with `Content-Length` framing; the
+body is MessagePack, so a `Uint8Array` (an attachment upload) travels as raw bytes.
+Contract methods are requests with positional params (`rpc.ts` `request()` always passes
+`ParameterStructures.byPosition` and trims trailing `undefined`s). Server pushes are
+notifications: `event`, `pty/data`, `pty/exit`; PTY input is `pty/write`, `pty/resize`,
+`pty/subscribe`, `pty/unsubscribe`; `ping` is a request.
 
-- **Local socket**: plain channel, 4-byte frames. The socket's 0600 mode is the access
-  control.
-- **TCP**: Noise on node:crypto (X25519, AES-256-GCM, SHA-256; Electron's BoringSSL has no ChaCha20-Poly1305), 2-byte frames,
-  messages chunked up to 64 MiB. The first byte picks the mode, and the mode (plus the
-  token id when pairing) is bound into the handshake prologue.
-  - **Connect**: `Noise_IK` — the client already knows the server's static key, and the
-    server admits only keys in `paired_devices`.
-  - **Pair**: `Noise_XXpsk3` with the secret from a pairing link
-    (`agentforge://pair?host&port&key&token`) as the PSK; the client checks the server
-    key against the one in the link, and the server confirms with an encrypted ack
-    before the client stores anything.
+- **Local socket**: no transport security. The socket's 0600 mode is the access control.
+- **TCP**: TLS 1.2 `ECDHE-PSK-CHACHA20-POLY1305`, no certificates (`transport.ts`). Not
+  TLS 1.3: Electron's BoringSSL has no TLS 1.3 external PSK. The PSK identity says which
+  secret the client holds; an unknown one fails the handshake, so nothing
+  unauthenticated reaches JSON-RPC.
+  - `device:<id>` — the device's own 32-byte secret (`paired_devices.secret`).
+  - `pair:<tokenId>` — the secret from a pairing link
+    (`agentforge://pair?host&port&token`, token = 8-byte id + 32-byte secret, 10 minutes).
+    The connection may only call `pair.complete(name, previous?)`, which redeems the
+    token and returns `{serverId, serverName, deviceId, secret}`; the client reconnects
+    as the device. `previous` is an HMAC of the token id under an old device secret, so
+    re-pairing replaces that device without sending its secret.
 
-Identities are X25519 key pairs (`identity.json`, mode 0600); a fingerprint is base32 of
-the first 10 bytes of the key's SHA-256. `noise.test.ts` checks the handshakes against the
-cacophony vectors.
+The server id is random (`identity.json`), not derived from a key.
 
 ## Key env vars
 

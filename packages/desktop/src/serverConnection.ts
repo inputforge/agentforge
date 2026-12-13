@@ -5,7 +5,9 @@
 
 import type { ServerEntry, ServerStatus } from "@agentforge/common/ipc";
 import type { ServerEvent, ServerInfo } from "@agentforge/common/rpc";
-import { type MessageChannel, RpcClient } from "@agentforge/protocol";
+import type { Duplex } from "node:stream";
+
+import { RpcClient } from "@agentforge/protocol";
 import { createLogger } from "./logger.ts";
 
 const log = createLogger("server-connection");
@@ -26,7 +28,7 @@ export interface ServerConnectionOptions {
   name: string;
   kind: "local" | "remote";
   address: string | null;
-  open: () => Promise<MessageChannel>;
+  open: () => Promise<Duplex>;
   listener: ConnectionListener;
 }
 
@@ -43,7 +45,7 @@ export class ServerConnection {
   private stopped = false;
   /** Sessions the renderer is attached to, by refcount: resubscribed after a reconnect. */
   private readonly ptySessions = new Map<string, number>();
-  private readonly open: () => Promise<MessageChannel>;
+  private readonly open: () => Promise<Duplex>;
   private readonly listener: ConnectionListener;
 
   constructor(options: ServerConnectionOptions) {
@@ -78,21 +80,20 @@ export class ServerConnection {
     this.clearRetry();
     this.setStatus("connecting", null);
     this.open().then(
-      (channel) => this.adopt(channel),
+      (stream) => this.adopt(stream),
       (error: unknown) =>
         this.disconnected(error instanceof Error ? error : new Error(String(error))),
     );
   }
 
-  /** Takes over a channel that is already open, such as the one pairing produced. */
-  adopt(channel: MessageChannel): void {
+  private adopt(stream: Duplex): void {
     if (this.stopped) {
-      channel.close();
+      stream.destroy();
       return;
     }
     this.rpc?.close();
     const rpc = new RpcClient(
-      channel,
+      stream,
       {
         onClose: (error) => {
           if (this.rpc === rpc) {

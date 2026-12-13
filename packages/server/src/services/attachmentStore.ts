@@ -23,8 +23,8 @@ export class AttachmentStore {
     this.root = join(dataDir, "attachments");
   }
 
-  async upload(name: string, data: string): Promise<PromptAttachment> {
-    if (typeof name !== "string" || typeof data !== "string") {
+  async upload(name: string, bytes: Uint8Array): Promise<PromptAttachment> {
+    if (typeof name !== "string" || !(bytes instanceof Uint8Array)) {
       throw new Error("An attachment needs a name and its contents.");
     }
     // basename() alone keeps "..", which would escape the upload directory.
@@ -32,7 +32,6 @@ export class AttachmentStore {
     if (!safeName || safeName === "." || safeName === "..") {
       throw new Error("That file name cannot be attached.");
     }
-    const bytes = Buffer.from(data, "base64");
     if (bytes.length > MAX_ATTACHMENT_BYTES) {
       throw new Error(`${safeName} is larger than 25 MB.`);
     }

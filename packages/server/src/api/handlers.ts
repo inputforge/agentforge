@@ -153,7 +153,7 @@ export interface ServerControl {
   listDevices(): PairedDevice[];
   inviteDevice(host: string): PairingInvite;
   revokeDevice(id: string): void;
-  uploadAttachment(name: string, data: string): Promise<PromptAttachment>;
+  uploadAttachment(name: string, data: Uint8Array): Promise<PromptAttachment>;
 }
 
 export interface HandlerDeps {

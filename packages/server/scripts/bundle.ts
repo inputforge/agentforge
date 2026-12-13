@@ -9,7 +9,16 @@ import { build, type BuildOptions } from "esbuild";
 const packageRoot = join(import.meta.dirname, "..");
 const repoRoot = join(packageRoot, "../..");
 
+/**
+ * CommonJS dependencies (vscode-jsonrpc) `require()` Node builtins, which an ESM bundle
+ * cannot do; esbuild's shim uses a `require` in scope when there is one.
+ */
+export const REQUIRE_SHIM =
+  'import { createRequire as __agentforgeCreateRequire } from "node:module";\n' +
+  "const require = __agentforgeCreateRequire(import.meta.url);";
+
 const shared = {
+  banner: { js: REQUIRE_SHIM },
   bundle: true,
   external: ["electron", "node-pty"],
   logLevel: "warning",
@@ -26,7 +35,7 @@ export async function buildServer(outDir: string): Promise<void> {
     build({
       ...shared,
       // The bundle is the `agentforge-server` bin.
-      banner: { js: "#!/usr/bin/env node" },
+      banner: { js: `#!/usr/bin/env node\n${REQUIRE_SHIM}` },
       entryPoints: [join(packageRoot, "src/main.ts")],
       outfile: join(outDir, "server.js"),
     }),

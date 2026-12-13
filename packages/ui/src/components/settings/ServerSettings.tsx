@@ -68,7 +68,7 @@ function NameForm({ serverId, info }: { serverId: string; info: ServerInfo }) {
             </dd>
             <dt className="text-fg-muted">Version</dt>
             <dd className="text-fg">{info.version}</dd>
-            <dt className="text-fg-muted">Fingerprint</dt>
+            <dt className="text-fg-muted">Server ID</dt>
             <dd className="select-text font-mono text-xs leading-5 text-fg">{info.id}</dd>
           </dl>
           <div>

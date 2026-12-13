@@ -3,7 +3,7 @@
  *
  * - The local socket is always open. Its file mode admits only this user, so what connects
  *   there is trusted the way a terminal is: the desktop app, or the CLI.
- * - The remote listener is open only while remote access is on. It speaks Noise and admits
+ * - The remote listener is open only while remote access is on. It speaks TLS-PSK and admits
  *   only paired devices, plus new devices holding a pairing link.
  */
 
@@ -15,12 +15,13 @@ import type { RemoteAccess, ServerInfo } from "@agentforge/common/rpc";
 import {
   listenLocal,
   listenSecure,
-  loadOrCreateIdentity,
+  loadOrCreateServerId,
   localSocketPath,
 } from "@agentforge/protocol";
 import { initBroadcast, broadcastNotification } from "./api/broadcast.ts";
 import { ConnectionHub } from "./api/hub.ts";
 import { startBackend } from "./bootstrap.ts";
+import { closeDb } from "./db/index.ts";
 import { logger } from "./lib/logger.ts";
 import { AttachmentStore } from "./services/attachmentStore.ts";
 import { DeviceService } from "./services/DeviceService.ts";
@@ -71,7 +72,7 @@ function closeServer(server: Server): Promise<void> {
 
 export async function startServer(options: StartServerOptions): Promise<RunningServer> {
   const { dataDir } = options;
-  const identity = loadOrCreateIdentity(join(dataDir, "identity.json"));
+  const serverId = loadOrCreateServerId(join(dataDir, "identity.json"));
   let config: ServerConfig = loadServerConfig(dataDir);
   let remoteAccess =
     options.remoteAccess === undefined ? config.remoteAccess : options.remoteAccess;
@@ -80,13 +81,13 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
   const hub = new ConnectionHub(() =>
     broadcastNotification({ devices: devices.list(), type: "devices-updated" }),
   );
-  const devices = new DeviceService(identity, (id) => hub.isDeviceConnected(id));
+  const devices = new DeviceService((id) => hub.isDeviceConnected(id));
   const attachments = new AttachmentStore(dataDir);
 
   const info = (): ServerInfo => ({
     homeDir: homedir(),
     hostname: hostname(),
-    id: identity.id,
+    id: serverId,
     name: config.name,
     platform: process.platform,
     remoteAccess,
@@ -94,30 +95,25 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
   });
 
   async function openRemoteListener(access: RemoteAccess): Promise<Server> {
-    const server = await listenSecure(
-      access,
-      {
-        identity,
-        isPaired: (key) => devices.pairedId(key) !== null,
-        onPaired: (key, name) => {
-          const id = devices.pair(key, name);
-          log.info("device paired", { device: id, name });
-        },
-        redeemPairingToken: (id) => devices.redeem(id),
-      },
-      (channel) => {
-        const deviceId = channel.peerKey === null ? null : devices.pairedId(channel.peerKey);
-        if (deviceId === null) {
-          channel.close();
+    const server = await listenSecure(access, {
+      onConnection: (socket, identity) => {
+        if (identity.kind === "device") {
+          devices.touch(identity.deviceId);
+          hub.accept(socket, identity.deviceId);
           return;
         }
-        devices.touch(deviceId);
-        hub.accept(channel, deviceId);
+        hub.acceptPairing(socket, (name, previous) => {
+          const device = devices.completePairing(identity.tokenId, name, previous);
+          log.info("device paired", { device: device.deviceId });
+          broadcastNotification({ devices: devices.list(), type: "devices-updated" });
+          return { ...device, serverId, serverName: config.name };
+        });
       },
-      (error, address) => {
+      onRejected: (error, address) => {
         log.warn("refused a connection", { address, reason: error.message });
       },
-    );
+      secretFor: (identity) => devices.secretFor(identity),
+    });
     log.info("accepting paired devices", { host: access.host, port: access.port });
     return trackSockets(server);
   }
@@ -208,7 +204,7 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     throw error;
   }
 
-  log.info("server ready", { id: identity.id, socket: socketPath });
+  log.info("server ready", { id: serverId, socket: socketPath });
 
   let stopping: Promise<void> | null = null;
   return {
@@ -225,6 +221,8 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
         if (remoteListener !== null) {
           await closeServer(remoteListener);
         }
+        // Last: a client call already in flight may still need it.
+        closeDb();
       })();
       return stopping;
     },
