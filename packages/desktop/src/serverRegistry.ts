@@ -121,6 +121,9 @@ export class ServerRegistry {
 
     const connection = this.addRemote(server);
     connection.adopt(channel);
+    // adopt() asks for the server's name; replies come in order, so once this one lands the
+    // entry carries that name instead of the address it was stored under.
+    await connection.call("server.info", []).catch(() => null);
     log.info("paired with a server", { address: connection.address, id });
     return connection.entry();
   }

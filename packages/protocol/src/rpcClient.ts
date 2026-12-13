@@ -11,6 +11,19 @@ import { type ClientMessage, parseServerMessage } from "./messages.ts";
 const PING_INTERVAL_MS = 20_000;
 const PING_TIMEOUT_MS = 15_000;
 
+/**
+ * Drops trailing `undefined` arguments. JSON turns an `undefined` array element into
+ * `null`, so an omitted optional parameter would reach the handler as `null`, a value a
+ * caller may mean (`server.setRemoteAccess(null)`), instead of being absent.
+ */
+export function trimOmitted(args: unknown[]): unknown[] {
+  let end = args.length;
+  while (end > 0 && args[end - 1] === undefined) {
+    end -= 1;
+  }
+  return end === args.length ? args : args.slice(0, end);
+}
+
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void };
 
 export interface RpcClientHandlers {
@@ -47,7 +60,7 @@ export class RpcClient {
     return new Promise((resolve, reject) => {
       this.pending.set(id, { reject, resolve });
       try {
-        this.send({ args, id, method, t: "call" });
+        this.send({ args: trimOmitted(args), id, method, t: "call" });
       } catch (error) {
         this.pending.delete(id);
         reject(error as Error);

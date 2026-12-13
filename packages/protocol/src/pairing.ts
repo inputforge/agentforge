@@ -43,9 +43,14 @@ export function formatPairingLink(link: PairingLink): string {
 }
 
 export function parsePairingLink(text: string): PairingLink {
+  // Accept the link inside whatever was copied with it, such as the CLI's whole output.
+  const found = /agentforge:\/\/pair\?\S+/u.exec(text)?.[0];
+  if (found === undefined) {
+    throw new Error("Not a pairing link.");
+  }
   let url: URL;
   try {
-    url = new URL(text.trim());
+    url = new URL(found);
   } catch {
     throw new Error("Not a pairing link.");
   }
