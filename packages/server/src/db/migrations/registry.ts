@@ -9,6 +9,7 @@ import m007 from "./007_assignment_verification.ts";
 import m008 from "./008_milestone_dependencies.ts";
 import m009 from "./009_initiative_handoffs.ts";
 import m010 from "./010_paired_devices.ts";
+import m011 from "./011_task_assignee.ts";
 import m012 from "./012_device_secrets.ts";
 
 export const migrations: Migration[] = [
@@ -22,5 +23,6 @@ export const migrations: Migration[] = [
   m008,
   m009,
   m010,
+  m011,
   m012,
 ];

@@ -96,7 +96,7 @@ test("starts and reviews an initiative through chat tools", async () => {
       type: "object",
       oneOf: expect.any(Array),
     });
-    expect(registered.tools).toHaveLength(24);
+    expect(registered.tools).toHaveLength(25);
     const removed = [
       "create_thread",
       "spawn_research_agent",
@@ -435,6 +435,13 @@ test("starts and reviews an initiative through chat tools", async () => {
     });
     taskService.delete(milestone.id);
     expect(taskStmts.get(followUp.id)?.dependsOn).toBeUndefined();
+
+    expect(
+      await call(tools, "create_user_task", { title: "Approve the release notes" }),
+    ).toMatchObject({ result: { content: [{ text: expect.stringContaining('"user"') }] } });
+    expect(await call(tools, "get_initiative", {})).toMatchObject({
+      result: { content: [{ text: expect.not.stringContaining("Approve the release notes") }] },
+    });
 
     await threads.unarchive(worker.id);
     const update = { body: "Run the full import test before reporting ready." };

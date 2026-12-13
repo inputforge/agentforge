@@ -313,7 +313,12 @@ export function createHandlers({ threads, projects, server }: HandlerDeps): Serv
     "tasks.move": (id, status, position) => {
       const before = requireTask(id);
       const task = taskService.update(id, { position, status });
-      if (task.status === "in_progress" && before.status !== "in_progress") {
+      if (task.status === before.status) {
+        return task;
+      }
+      if (task.assignee === "user") {
+        if (task.status === "done") threads.userTaskDone(task);
+      } else if (task.status === "in_progress") {
         threads.startTask(task);
       }
       return task;

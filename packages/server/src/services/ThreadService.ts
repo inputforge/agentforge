@@ -26,7 +26,7 @@ import { GitWorktreeManager } from "./GitWorktreeManager.ts";
 import { activityThread, handoffFor, recordInitiativeActivity } from "./initiativeActivity.ts";
 import { requireProject } from "./ProjectService.ts";
 import { validateAttachments } from "./promptAttachments.ts";
-import { workOnTaskPrompt } from "./TaskService.ts";
+import { userTaskDonePrompt, workOnTaskPrompt } from "./TaskService.ts";
 import { threadSessions } from "./ThreadSessionManager.ts";
 
 const log = logger.child("thread-service");
@@ -480,6 +480,14 @@ export class ThreadService {
 
   async sendAppMessage(id: string, text: string): Promise<void> {
     await threadSessions.send(requireLiveThread(id), text, undefined, { origin: { kind: "app" } });
+  }
+
+  /** Tell the agent the user did what it asked. An archived thread has no one to tell. */
+  userTaskDone(task: Task): void {
+    const thread = requireThread(task.threadId);
+    if (thread.archivedAt === null) {
+      this.sendInBackground(thread, userTaskDonePrompt(task), { kind: "app" });
+    }
   }
 
   /** Put the thread's agent on a task: what dragging it into progress means. */

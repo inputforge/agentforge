@@ -533,7 +533,7 @@ const TASK_COLS = `
   t.id,
   t.thread_id    AS threadId,
   th.project_id  AS projectId,
-  t.title, t.notes, t.status, t.source,
+  t.title, t.notes, t.status, t.source, t.assignee,
   t.external_ref AS externalRef,
   t.external_url AS externalUrl,
   t.position,
@@ -562,11 +562,12 @@ export const taskStmts = {
   },
   insert: (task: Omit<Task, "projectId">): void => {
     q(
-      `INSERT INTO tasks (id, thread_id, title, notes, status, source, external_ref,
+      `INSERT INTO tasks (id, thread_id, title, notes, status, source, assignee, external_ref,
                           external_url, position, created_at, updated_at)
-       VALUES ($id, $threadId, $title, $notes, $status, $source, $externalRef,
+       VALUES ($id, $threadId, $title, $notes, $status, $source, $assignee, $externalRef,
                $externalUrl, $position, $createdAt, $updatedAt)`,
     ).run({
+      $assignee: task.assignee,
       $createdAt: task.createdAt,
       $externalRef: task.externalRef,
       $externalUrl: task.externalUrl,

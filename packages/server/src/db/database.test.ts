@@ -112,6 +112,7 @@ function seedThread(id = "th1", overrides: Partial<Thread> = {}): Thread {
 
 function seedTask(id: string, threadId = "th1", position = 0): void {
   taskStmts.insert({
+    assignee: "agent",
     createdAt: 1,
     externalRef: null,
     externalUrl: null,

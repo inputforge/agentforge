@@ -111,9 +111,11 @@ Tickets do not exist: GitHub/Linear issues are only imported into threads as tas
   start point, optionally copy uncommitted changes, then ACP `session/fork` into the new
   cwd so the conversation carries over). `planMode` threads are Claude-only and read-only.
 - **Task** — a checklist item in a thread: `todo` / `in_progress` / `done`, `source`
-  `user` | `agent` | `plan` | `issue`. An initiative's tasks are its milestones.
-  Moving a task to `in_progress` (`tasks.move`) prompts its agent to work on it, queued
-  behind a running turn. Moving to `done` only changes status.
+  `user` | `agent` | `plan` | `issue`, `assignee` `agent` | `user`. An initiative's
+  agent tasks are its milestones. Moving an agent task to `in_progress` (`tasks.move`)
+  prompts its agent to work on it, queued behind a running turn. A `user` task is a to-do
+  an agent handed the human (MCP `create_user_task`); it is listed under Your tasks on
+  Home, and moving it to `done` tells the agent (`ThreadService.userTaskDone`).
 
 ### Process model
 
@@ -129,7 +131,7 @@ Tickets do not exist: GitHub/Linear issues are only imported into threads as tas
    suppressed), else `newSession` → set plan mode. Claude sessions that get the server also
    get `_meta.claudeCode.options.disallowedTools` = its native subagent tools
    (`CLAUDE_CROSS_THREAD_TOOLS`), so delegation goes through threads instead.
-4. Tasks arrive from the MCP tools (`list_tasks`/`create_task`/`update_task`), from ACP
+4. Tasks arrive from the MCP tools (`list_tasks`/`create_task`/`create_user_task`/`update_task`), from ACP
    `plan` updates (`TaskService.syncPlan`), from plan-mode `ExitPlanMode`
    (`replacePlanUnits`), from the user, and from issue imports.
 5. A turn ending sets the thread `idle`/`error` and `unread`; queued prompts are sent

@@ -57,7 +57,7 @@ export function registerInitiativeTools(
     },
     () => {
       const coordinator = threads.requireCoordinator(threadId);
-      const tasks = taskStmts.listByThread(threadId);
+      const tasks = taskStmts.listByThread(threadId).filter((task) => task.assignee === "agent");
       const milestones = new Map(tasks.map((task) => [task.id, task]));
       return text({
         ...coordinator.initiative,

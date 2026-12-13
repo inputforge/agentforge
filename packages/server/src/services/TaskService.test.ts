@@ -122,4 +122,11 @@ describe("create", () => {
       taskService.create("th1", { source: "user", status: "later" as "todo", title: "x" }),
     ).toThrow(/status/);
   });
+
+  it("is the agent's unless handed to the user", () => {
+    expect(taskService.create("th1", { source: "user", title: "mine" }).assignee).toBe("agent");
+    expect(
+      taskService.create("th1", { assignee: "user", source: "agent", title: "approve" }).assignee,
+    ).toBe("user");
+  });
 });

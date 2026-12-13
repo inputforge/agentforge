@@ -11,6 +11,7 @@ const statusSchema = z.enum(TASK_STATUSES as [Task["status"], ...Task["status"][
 export function briefTask(task: Task) {
   return {
     ...(task.dependsOn && { dependsOn: task.dependsOn }),
+    assignee: task.assignee,
     id: task.id,
     notes: task.notes,
     source: task.source,
@@ -44,6 +45,27 @@ export function registerTaskTools(server: McpServer, threadId: string): void {
     },
     ({ notes, status, title }) =>
       text(briefTask(taskService.create(threadId, { notes, source: "agent", status, title }))),
+  );
+
+  server.registerTool(
+    "create_user_task",
+    {
+      description:
+        "Hand the user a to-do that only they can do: an approval, a credential, a decision " +
+        "outside the code, a manual check. It is listed under Your tasks on their AgentForge " +
+        "Home, and you are told when they finish it. Do not use it for questions you can ask " +
+        "in your reply, or for your own work (use create_task).",
+      inputSchema: z.object({
+        notes: z.string().optional().describe("What exactly to do and why it is needed"),
+        title: z.string().min(1).describe("An imperative, e.g. 'Approve the privacy label'"),
+      }),
+    },
+    ({ notes, title }) =>
+      text(
+        briefTask(
+          taskService.create(threadId, { assignee: "user", notes, source: "agent", title }),
+        ),
+      ),
   );
 
   server.registerTool(

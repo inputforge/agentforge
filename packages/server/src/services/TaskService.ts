@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 
-import type { IssueImport, Task, TaskSource, TaskStatus } from "@agentforge/common/types";
+import type {
+  IssueImport,
+  Task,
+  TaskAssignee,
+  TaskSource,
+  TaskStatus,
+} from "@agentforge/common/types";
 import { taskStmts, threadStmts } from "../db/index.ts";
 import { broadcastNotification } from "../api/broadcast.ts";
 
@@ -23,6 +29,7 @@ interface NewTask {
   notes?: string;
   status?: TaskStatus;
   source: TaskSource;
+  assignee?: TaskAssignee;
   externalRef?: string | null;
   externalUrl?: string | null;
 }
@@ -58,6 +65,7 @@ class TaskService {
     const now = Date.now();
     const id = randomUUID();
     taskStmts.insert({
+      assignee: input.assignee ?? "agent",
       createdAt: now,
       externalRef: input.externalRef ?? null,
       externalUrl: input.externalUrl ?? null,
@@ -95,7 +103,10 @@ class TaskService {
       throw new Error("Only an active initiative coordinator can set milestone dependencies.");
     }
     const milestones = new Map(
-      taskStmts.listByThread(coordinatorId).map((task) => [task.id, task]),
+      taskStmts
+        .listByThread(coordinatorId)
+        .filter((task) => task.assignee === "agent")
+        .map((task) => [task.id, task]),
     );
     const dependsOn = [...new Set(prerequisites)];
     if (!milestones.has(id) || dependsOn.some((prerequisite) => !milestones.has(prerequisite))) {
@@ -148,6 +159,7 @@ class TaskService {
       }
       const now = Date.now();
       taskStmts.insert({
+        assignee: "agent",
         createdAt: now,
         externalRef: null,
         externalUrl: null,
@@ -179,6 +191,7 @@ class TaskService {
     const now = Date.now();
     for (const unit of units) {
       taskStmts.insert({
+        assignee: "agent",
         createdAt: now,
         externalRef: `unit:${unit.number}`,
         externalUrl: null,
@@ -230,6 +243,11 @@ class TaskService {
 }
 
 export const taskService = new TaskService();
+
+/** What the agent is told when the user finishes a task it handed them. */
+export function userTaskDonePrompt(task: Task): string {
+  return `The user finished the task you handed them: ${task.title} (id ${task.id}). Carry on.`;
+}
 
 /** The prompt a task drag sends to its thread's agent. */
 export function workOnTaskPrompt(task: Task): string {
