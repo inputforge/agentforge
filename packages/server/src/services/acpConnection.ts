@@ -10,6 +10,7 @@ import type {
   PromptRequest,
   RequestPermissionRequest,
   RequestPermissionResponse,
+  ResumeSessionRequest,
   SessionNotification,
   SessionOptionsRequest,
   SetSessionConfigOptionRequest,
@@ -81,6 +82,10 @@ export class AcpConnection {
 
   loadSession(params: LoadSessionRequest) {
     return this.connection.agent.request(methods.agent.session.load, params);
+  }
+
+  resumeSession(params: ResumeSessionRequest) {
+    return this.connection.agent.request(methods.agent.session.resume, params);
   }
 
   forkSession(params: ForkSessionRequest) {

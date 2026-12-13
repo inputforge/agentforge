@@ -550,6 +550,23 @@ class ThreadSessionManager {
           log.warn("fork failed; starting fresh", { threadId: thread.id, ...errorMeta(error) });
         }
       }
+      if (
+        !options.forkFrom &&
+        thread.sessionId &&
+        init.agentCapabilities?.sessionCapabilities?.resume
+      ) {
+        try {
+          const response = await connection.resumeSession({
+            _meta: meta,
+            cwd,
+            mcpServers,
+            sessionId: thread.sessionId,
+          });
+          return { ...response, sessionId: thread.sessionId };
+        } catch (error) {
+          log.warn("resume failed", { threadId: thread.id, ...errorMeta(error) });
+        }
+      }
       const loadId = options.forkFrom ?? thread.sessionId;
       if (loadId && init.agentCapabilities?.loadSession) {
         session.replaying = true;
