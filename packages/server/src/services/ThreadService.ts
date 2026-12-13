@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
 import type { CreateThreadInput, MoveToWorktreeOptions, ServerEvent } from "@agentforge/common/rpc";
+import { AGENT_TYPES } from "@agentforge/common/types";
 import type {
   AgentConfigChoice,
   AgentType,
@@ -31,7 +32,6 @@ import { threadSessions } from "./ThreadSessionManager.ts";
 
 const log = logger.child("thread-service");
 
-const AGENT_TYPES: readonly AgentType[] = ["claude-code", "codex", "custom"];
 const MODES: readonly ThreadMode[] = ["local", "worktree"];
 const TITLE_LIMIT = 72;
 const decisionAnswerSchema = z.union([

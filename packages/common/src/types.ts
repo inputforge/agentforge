@@ -1,4 +1,5 @@
-export type AgentType = "claude-code" | "codex" | "custom";
+export const AGENT_TYPES = ["claude-code", "codex", "antigravity", "custom"] as const;
+export type AgentType = (typeof AGENT_TYPES)[number];
 
 /**
  * The ACP session config categories the composer offers: the model, its reasoning level,
@@ -282,13 +283,13 @@ export type TaskStatus = "todo" | "in_progress" | "done";
  */
 export type TaskSource = "user" | "agent" | "plan" | "issue";
 
-/** A checklist item inside a thread. */
 /**
  * Who does a task. `user` tasks are to-dos an agent hands the human (an approval, a credential,
  * a manual check); they are listed on Home, and finishing one tells the agent.
  */
 export type TaskAssignee = "agent" | "user";
 
+/** A checklist item inside a thread. */
 export interface Task {
   id: string;
   threadId: string;
@@ -298,8 +299,8 @@ export interface Task {
   dependsOn?: string[];
   status: TaskStatus;
   source: TaskSource;
-  /** `github:owner/repo#12`, `linear:ENG-12`, or for plan units `unit:3`. */
   assignee: TaskAssignee;
+  /** `github:owner/repo#12`, `linear:ENG-12`, or for plan units `unit:3`. */
   externalRef: string | null;
   externalUrl: string | null;
   position: number;

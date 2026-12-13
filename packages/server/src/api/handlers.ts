@@ -30,6 +30,7 @@ import {
 import { listDirectory } from "../lib/listDirectory.ts";
 import { errorMeta, logger } from "../lib/logger.ts";
 import { discoverConfig } from "../services/agentConfig.ts";
+import { resolveAntigravityPath } from "../services/antigravityExecutable.ts";
 import { resolveClaudePath } from "../services/claudeAcpChannel.ts";
 import { codexService } from "../services/CodexService.ts";
 import { diffBase } from "../services/GitWatcher.ts";
@@ -164,6 +165,7 @@ export interface HandlerDeps {
 
 export function createHandlers({ threads, projects, server }: HandlerDeps): ServerHandlers {
   return {
+    "agents.antigravity.path": resolveAntigravityPath,
     "agents.claude.path": resolveClaudePath,
     "agents.config": (projectId, agentType, customCommand) =>
       discoverConfig(requireProject(projectId).localPath, agentType, customCommand),

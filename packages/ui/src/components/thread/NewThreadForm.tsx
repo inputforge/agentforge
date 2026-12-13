@@ -2,8 +2,8 @@ import { FolderGit2, MessageSquarePlus, ClipboardList, Target } from "lucide-rea
 import { useCallback, useMemo, useState } from "react";
 import type { ChangeEvent } from "react";
 
+import { AGENT_TYPES } from "@agentforge/common/types";
 import { useAvailableCoordinatorProjects } from "../../hooks/useAvailableCoordinatorProjects";
-import { AGENT_TYPES } from "../../lib/agents";
 import { api } from "../../lib/api";
 import { useStore } from "../../store";
 import type { AgentType, Thread, ThreadMode } from "../../types";
@@ -190,7 +190,7 @@ export function NewThreadForm({
         agentType={agentType}
         agents={AGENT_RAIL}
         onAgentChange={setAgentType}
-        configSource={JSON.stringify([agentType, command])}
+        configSource={JSON.stringify([projectId, agentType, command])}
         loadConfig={projectId && agentReady ? loadConfig : undefined}
         pickAttachments={pickAttachments}
         onSend={create}

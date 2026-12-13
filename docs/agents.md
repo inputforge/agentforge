@@ -1,6 +1,6 @@
 # Agents
 
-AgentForge can run any coding agent that ships as a CLI. Three agent types are built in; anything else can be used as a custom command.
+AgentForge has built-in support for Claude Code, Codex, and Antigravity. Other ACP agents can run as custom commands.
 
 ## Built-in agents
 
@@ -18,8 +18,17 @@ mode, where only read-only work is allowed. Claude is the only agent with plan m
 
 Runs OpenAI Codex through [`codex-acp`](https://github.com/zed-industries/codex-acp).
 
-**Requirements:** `codex-acp` on your PATH (or `CODEX_ACP_PATH`), signed in. The new-thread
-dialog disables Codex and says why if it is missing or signed out.
+**Requirements:** `codex-acp` on your PATH (or `CODEX_ACP_PATH`), signed in.
+
+### Antigravity (antigravity)
+
+Runs Google Antigravity through its [native ACP server](https://antigravity.google/docs/cli/acp/).
+Select **Antigravity** in the new-thread composer to use the models and settings offered by your CLI.
+
+Install Antigravity CLI 1.5.0 or later on the machine hosting the project, then run `agy acp --help`
+to verify ACP support and `agy acp --login` to sign in. AgentForge uses `agy` from the server's
+PATH or the absolute executable path in `ANTIGRAVITY_PATH`. Check **Settings → Agents** for the
+resolved path. Standard threads use AgentForge's automatic tool approval policy.
 
 ### Custom
 

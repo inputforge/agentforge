@@ -4,6 +4,7 @@ import type { ChildProcess } from "node:child_process";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk/unstable";
 
 import type { AgentType } from "@agentforge/common/types";
+import { resolveAntigravityPath } from "./antigravityExecutable.ts";
 import { spawnClaudeAcpProcess } from "./claudeAcpChannel.ts";
 import { codexService, NOT_INSTALLED_ERROR } from "./CodexService.ts";
 
@@ -15,6 +16,9 @@ export function buildCommand(agentType: AgentType, customCommand?: string): stri
     }
     case "codex": {
       return "codex-acp";
+    }
+    case "antigravity": {
+      return "agy acp";
     }
     case "custom": {
       const command = customCommand?.trim();
@@ -80,6 +84,15 @@ export function spawnAgentProcess(
       throw new Error(NOT_INSTALLED_ERROR);
     }
     return spawn(executable, [], spawnOpts);
+  }
+  if (agentType === "antigravity") {
+    const executable = resolveAntigravityPath();
+    if (!executable) {
+      throw new Error(
+        "Antigravity CLI (agy) was not found. Install it on PATH or set ANTIGRAVITY_PATH to its absolute path.",
+      );
+    }
+    return spawn(executable, ["acp"], spawnOpts);
   }
   const parsed = parseCommand(command);
   if (!parsed) {

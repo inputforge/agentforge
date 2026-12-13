@@ -42,6 +42,7 @@ export function Welcome() {
   const agents = executables && [
     { name: "Claude Code", ...executables.claude },
     { name: "Codex", ...executables.codex },
+    { name: "Antigravity", ...executables.antigravity },
   ];
   const found = agents?.filter((agent) => agent.path) ?? [];
   const missing = agents !== undefined && found.length === 0;
@@ -72,7 +73,7 @@ export function Welcome() {
               ? "Looking for agents on your PATH…"
               : missing
                 ? agents.map((agent) => <p key={agent.name}>{agent.detail}</p>)
-                : `Found ${found.map((agent) => agent.name).join(" and ")}.`}
+                : `Found ${new Intl.ListFormat().format(found.map((agent) => agent.name))}.`}
           </Step>
           <Step
             icon={Circle}

@@ -14,10 +14,10 @@ Get AgentForge running in under five minutes.
     See [the install docs](https://docs.anthropic.com/en/docs/claude-code).
   - **Codex** → provides `codex-acp`, the ACP adapter (not the plain `codex` CLI):
     `npm install -g @zed-industries/codex-acp`
+  - **Antigravity** → provides `agy acp` in [Antigravity CLI](https://antigravity.google/docs/cli/acp/) 1.5.0 and later. Sign in with `agy acp --login`.
   - **Custom** — any CLI that speaks ACP; you supply the command.
 
-Check they resolve: `command -v claude` / `command -v codex-acp`. If a binary is
-missing, that agent type reports unavailable in the UI; the rest of the app works.
+Check the executable in **Settings → Agents** or run `command -v` with the binary name.
 
 ## Install and run
 
@@ -42,7 +42,7 @@ project for **pull** and **terminal** actions on its checkout.
 Click **NEW THREAD** at the top of the board (or under the project in the sidebar):
 
 - **Prompt** — what the agent should do. Write it the way you'd brief a developer.
-- **Agent** — **Claude**, **Codex**, or **Custom** (any ACP agent command).
+- **Agent** — **Claude Code**, **Codex**, **Antigravity**, or **Custom ACP**.
 - **Where** — **LOCAL** works in the project checkout; **NEW WORKTREE** gives the thread its
   own branch (`agent/<threadId>`) under `<repo>/.agentforge/worktrees/`.
 - **Plan mode** (Claude only) — read-only research; the agent's plan becomes tasks.

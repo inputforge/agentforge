@@ -82,6 +82,7 @@ export interface ShellSession {
 
 export const api = {
   agents: {
+    antigravityPath: (serverId: string) => invoke(serverId, "agents.antigravity.path"),
     claudePath: (serverId: string) => invoke(serverId, "agents.claude.path"),
     config: (projectId: string, agentType: AgentType, customCommand?: string) =>
       invoke(() => byProject(projectId), "agents.config", projectId, agentType, customCommand),

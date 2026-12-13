@@ -3,6 +3,7 @@ import { Readable, Writable } from "node:stream";
 import { ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk/unstable";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 
+import { AGENT_TYPES } from "@agentforge/common/types";
 import type { AgentConfigCategory, AgentConfigOption, AgentType } from "@agentforge/common/types";
 import { AcpConnection } from "./acpConnection.ts";
 import { buildCommand, killProcessTree, spawnAgentProcess } from "./agentProcess.ts";
@@ -97,7 +98,7 @@ export function discoverConfig(
 }
 
 async function readFreshConfig(cwd: string, agentType: AgentType, customCommand?: string) {
-  if (agentType !== "claude-code" && agentType !== "codex" && agentType !== "custom") {
+  if (!AGENT_TYPES.includes(agentType)) {
     throw new Error("Unknown agent type.");
   }
   const proc = spawnAgentProcess(agentType, buildCommand(agentType, customCommand), cwd);

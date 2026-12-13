@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { expect, test, vi } from "vitest";
@@ -9,6 +9,7 @@ import { expect, test, vi } from "vitest";
 import { closeDb, initDb, projectStmts, threadStmts } from "../db/index.ts";
 import { AcpConnection } from "./acpConnection.ts";
 import { discoverConfig } from "./agentConfig.ts";
+import { resolveAntigravityPath } from "./antigravityExecutable.ts";
 import { ThreadService } from "./ThreadService.ts";
 import { threadSessions } from "./ThreadSessionManager.ts";
 
@@ -405,3 +406,100 @@ test("compacts before the cache cutoff and drains queued prompts when compaction
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform === "win32")(
+  "launches Antigravity for settings and prompts and resumes the same session after restart",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agentforge-antigravity-"));
+    const executable = join(dir, "agy");
+    const service = new ThreadService(() => undefined);
+    let threadId: string | undefined;
+    try {
+      await writeFile(
+        executable,
+        `#!/usr/bin/env node
+const { realpathSync } = require("node:fs");
+const { createInterface } = require("node:readline");
+if (process.argv[2] !== "acp" || process.argv.length !== 3) process.exit(2);
+
+const configOptions = [{
+  category: "model", id: "model", name: "Model", type: "select",
+  currentValue: "gemini", options: [{ name: "Gemini", value: "gemini" }],
+}];
+let sessionId;
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  let result;
+  switch (method) {
+    case "initialize":
+      result = { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } };
+      break;
+    case "session/new":
+    case "session/resume":
+      if (realpathSync(params.cwd) !== process.cwd()) process.exit(3);
+      sessionId = method === "session/new" ? String(process.pid) : params.sessionId;
+      result = method === "session/new" ? { configOptions, sessionId } : { configOptions };
+      break;
+    case "session/prompt":
+      if (params.sessionId !== sessionId) process.exit(4);
+      result = { stopReason: "end_turn" };
+      break;
+    default:
+      process.exit(5);
+  }
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+});
+`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv("PATH", [dir, dirname(process.execPath)].join(delimiter));
+      vi.stubEnv("ANTIGRAVITY_PATH", undefined);
+      expect(resolveAntigravityPath()).toBe(executable);
+      await expect(discoverConfig(dir, "antigravity")).resolves.toMatchObject([
+        { id: "model", choices: [{ id: "gemini", name: "Gemini" }] },
+      ]);
+
+      vi.stubEnv("ANTIGRAVITY_PATH", join(dir, "missing"));
+      expect(resolveAntigravityPath()).toBeNull();
+      vi.stubEnv("ANTIGRAVITY_PATH", executable);
+      vi.stubEnv("PATH", dirname(process.execPath));
+      initDb(dir);
+      projectStmts.insert.run({
+        baseBranch: "main",
+        createdAt: 0,
+        id: "project",
+        localPath: dir,
+        name: "Example",
+        repoUrl: "",
+      });
+      const thread = await service.create({
+        agentType: "antigravity",
+        mode: "local",
+        planMode: false,
+        projectId: "project",
+        prompt: "",
+      });
+      threadId = thread.id;
+      expect(thread.command).toBe("agy acp");
+      await service.send(thread.id, "First prompt");
+      await threadSessions.whenIdle(thread.id);
+      const sessionId = threadStmts.get(thread.id)?.sessionId;
+      expect(sessionId).toBeTruthy();
+
+      await service.restart(thread.id);
+      await service.send(thread.id, "Follow-up prompt");
+      await threadSessions.whenIdle(thread.id);
+      expect(threadStmts.get(thread.id)?.sessionId).toBe(sessionId);
+      expect(threadSessions.getChat(thread.id)).toMatchObject({
+        lastError: null,
+        status: "completed",
+        userMessages: [{ userText: "First prompt" }, { userText: "Follow-up prompt" }],
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      if (threadId) await threadSessions.discard(threadId);
+      closeDb();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);

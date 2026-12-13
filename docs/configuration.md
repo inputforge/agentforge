@@ -12,8 +12,8 @@ every task together (each card is tagged with its project). Removing a project s
 agents, removes its worktrees and forgets its threads and tasks; the repository itself is
 not touched.
 
-Open **Settings** from the sidebar. **App settings** shows the Claude Code and Codex
-executable paths and manages shared GitHub and Linear credentials and issue import
+Open **Settings** from the sidebar. **Agents** shows executable paths for the selected
+server. Settings also manages shared GitHub and Linear credentials and issue import
 defaults. In **Project settings**, pick a repository to change its display name, default
 base branch, or issue import overrides. Use **Use inherited values** to reset an override.
 
@@ -24,6 +24,7 @@ base branch, or issue import overrides. Use **Use inherited values** to reset an
 | `AGENTFORGE_DEV`                  | unset       | Load the renderer from the Vite dev server instead of `app://`                                                                  |
 | `CLAUDE_CODE_EXECUTABLE`          | PATH lookup | Path to the `claude` binary                                                                                                     |
 | `CODEX_ACP_PATH`                  | PATH lookup | Path to the `codex-acp` binary                                                                                                  |
+| `ANTIGRAVITY_PATH`                | PATH lookup | Absolute path to the `agy` binary                                                                                               |
 | `AGENTFORGE_IDLE_COMPACT_MINUTES` | `4`         | Minutes from prompt dispatch to target background compaction. Accepts `0` through `4`, including fractions. Set `0` to disable. |
 | `LOG_LEVEL`                       | `info`      | Backend log level                                                                                                               |
 | `LOG_FORMAT`                      | pretty      | Set to `json` for structured logs                                                                                               |
@@ -42,9 +43,9 @@ On startup the backend creates the SQLite file if needed and runs migrations def
 ## Agents and tasks
 
 Agents speak **ACP** (Agent Client Protocol) over ndJSON stdio: Claude Code through the
-bundled `claude-agent-acp` adapter, Codex through `codex-acp`, custom agents through the
-command you give. AgentForge serves an `agentforge` MCP server to every agent over the same
-connection (MCP-over-ACP) with task tools scoped to the thread and tools to list, read,
+bundled `claude-agent-acp` adapter, Codex through `codex-acp`, Antigravity through `agy acp`,
+and custom agents through the command you give. AgentForge serves the `agentforge` MCP
+server to agents that advertise MCP-over-ACP support, with task tools scoped to the thread and tools to list, read,
 start, message, wait on and interrupt other threads. An agent that also sends ACP `plan` updates gets those mirrored as tasks. There is
 nothing to configure.
 

@@ -23,6 +23,7 @@ export function AgentSettings({ serverId }: { serverId: string }) {
         {[
           { label: "Claude Code", status: executables?.claude },
           { label: "Codex", status: executables?.codex },
+          { label: "Antigravity", status: executables?.antigravity },
         ].map(({ label, status }) => (
           <div key={label} className="grid gap-2 border-b border-line pb-4 last:border-0 last:pb-0">
             <dt className="font-medium text-fg-strong">{label}</dt>

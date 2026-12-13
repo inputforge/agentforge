@@ -131,6 +131,7 @@ export interface DirectoryListing {
 }
 
 export interface ServerMethods {
+  "agents.antigravity.path": () => string | null;
   "agents.claude.path": () => string | null;
   "agents.config": (
     projectId: string,
@@ -271,6 +272,7 @@ export type ServerHandlers = {
 
 /** Every method name, for validating what a client sends before dispatching it. */
 export const SERVER_METHOD_NAMES: readonly ServerMethod[] = [
+  "agents.antigravity.path",
   "agents.claude.path",
   "agents.config",
   "attachments.upload",

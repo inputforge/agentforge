@@ -1,6 +1,6 @@
 # AgentForge
 
-Run AI coding agents (Claude Code, Codex, or any ACP agent) as conversations — **threads** —
+Run AI coding agents (Claude Code, Codex, Antigravity, or any ACP agent) as conversations — **threads** —
 across all your repositories, and track their work as **tasks** on one board.
 
 ## Getting started
@@ -19,6 +19,7 @@ An AgentForge window opens. Add a repository from the **PROJECTS** sidebar.
 - At least one agent CLI on your `PATH` — AgentForge does not ship them:
   - **Claude Code** → `claude`
   - **Codex** → `codex-acp` (`npm install -g @zed-industries/codex-acp`)
+  - **Antigravity** → [Antigravity CLI](https://antigravity.google/docs/cli/acp/) 1.5.0+ (`agy acp`)
 
 ## Concepts
 
@@ -63,11 +64,12 @@ npm run package:dir   # unsigned .app for local testing
 
 ## Configuration
 
-| Environment variable     | Default     | Purpose                        |
-| ------------------------ | ----------- | ------------------------------ |
-| `CLAUDE_CODE_EXECUTABLE` | PATH lookup | Path to the `claude` binary    |
-| `CODEX_ACP_PATH`         | PATH lookup | Path to the `codex-acp` binary |
-| `LOG_LEVEL`              | `info`      | Backend log level              |
+| Environment variable     | Default     | Purpose                           |
+| ------------------------ | ----------- | --------------------------------- |
+| `CLAUDE_CODE_EXECUTABLE` | PATH lookup | Path to the `claude` binary       |
+| `CODEX_ACP_PATH`         | PATH lookup | Path to the `codex-acp` binary    |
+| `ANTIGRAVITY_PATH`       | PATH lookup | Absolute path to the `agy` binary |
+| `LOG_LEVEL`              | `info`      | Backend log level                 |
 
 ## Stack
 

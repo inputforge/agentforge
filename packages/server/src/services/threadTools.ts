@@ -37,7 +37,10 @@ function briefThread(thread: Thread, self: string) {
   };
 }
 
-const agentTypeInput = z.enum(["claude-code", "codex"]).optional().describe("Defaults to yours");
+const agentTypeInput = z
+  .enum(["claude-code", "codex", "antigravity"])
+  .optional()
+  .describe("Defaults to yours");
 const promptInput = z.string().trim().min(1);
 const spawnAgentInput = z
   .discriminatedUnion("kind", [
