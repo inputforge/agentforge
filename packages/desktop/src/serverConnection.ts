@@ -103,7 +103,11 @@ export class ServerConnection {
         },
         onEvent: (event) => this.receiveEvent(event as ServerEvent),
         onPtyData: (session, data) => this.listener.onPtyData(this.id, session, data),
-        onPtyExit: (session, code) => this.listener.onPtyExit(this.id, session, code),
+        onPtyExit: (session, code) => {
+          // The pane stays open to show the final output. Reconnecting must not reset it.
+          this.ptySessions.delete(session);
+          this.listener.onPtyExit(this.id, session, code);
+        },
       },
       // The local socket cannot silently vanish the way a network path can.
       { heartbeat: this.kind === "remote" },
