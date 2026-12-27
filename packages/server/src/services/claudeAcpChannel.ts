@@ -54,9 +54,8 @@ export function spawnClaudeAcpProcess(cwd: string): ChildProcess {
       ...process.env,
       CLAUDE_CODE_EXECUTABLE: claudePath,
       ELECTRON_RUN_AS_NODE: "1",
-      // Claude cuts every MCP call off at a wall-clock limit (60s by default) that progress
-      // notifications do not extend, so wait_for_threads failed after a minute whatever
-      // timeout the agent asked for. A minute over the longest wait lets it answer itself.
+      // Progress resets the idle timeout. Leave room for the longest wait_for_threads
+      // call to return before the separate wall-clock limit.
       MCP_TOOL_TIMEOUT: String((MAX_WAIT_SECONDS + 60) * 1000),
     },
     stdio: ["pipe", "pipe", "pipe"],

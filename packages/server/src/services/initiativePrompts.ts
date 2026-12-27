@@ -10,7 +10,21 @@ export const coordinatorInstructions = [
   "Default to one to three short bullets: outcome, blocker, or decision needed. Expand on request.",
 ].join("\n");
 
-export function initiativeInstructions(thread: Thread, message: string): string | undefined {
+const systemInstructions = [
+  "[AgentForge system]",
+  "You work across the user's projects, not inside one. Your directory is scratch space, not a repository.",
+  "Use list_projects and list_threads to see the work. Do project work through threads: spawn_agent with kind worker and a projectId, then follow it with wait_for_threads or read_thread.",
+  "Use send_message to steer a running thread and interrupt_thread to stop one. Answer questions about status from the threads themselves rather than guessing.",
+  "control_agentforge runs AgentForge itself, as the user would from its UI: projects, threads, tasks, docs, initiatives, commits and rebases. Confirm with the user before removing a project or deleting a thread.",
+  "open_in_ui shows the user a thread, project, doc, initiative or page in their window, or a new-thread form filled in for them to send. Use it when they ask to see something.",
+  "Keep replies short: what you started or found, and what needs the user.",
+].join("\n");
+
+/** Instructions for a thread's role, sent with each prompt. Plain threads have none. */
+export function roleInstructions(thread: Thread, message: string): string | undefined {
+  if (thread.projectId === null) {
+    return systemInstructions;
+  }
   if (thread.initiative) {
     const { goal } = thread.initiative;
     return [

@@ -8,10 +8,10 @@ import {
   docUpdateSchema,
   projectDocs,
 } from "./ProjectDocService.ts";
-import { requireThread } from "./ThreadService.ts";
+import { requireProjectThread } from "./ThreadService.ts";
 
 export function registerProjectDocTools(server: McpServer, threadId: string): void {
-  const thread = () => requireThread(threadId);
+  const thread = () => requireProjectThread(threadId);
   const docId = z.string().min(1).describe("Document ID from list_docs or create_doc");
 
   server.registerTool(

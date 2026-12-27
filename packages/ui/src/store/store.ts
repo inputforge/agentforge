@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import { LOCAL_SERVER_ID, type ServerEntry } from "@agentforge/common/ipc";
-import type { PairedDevice, ServerInfo } from "@agentforge/common/rpc";
+import type { PairedDevice, ServerInfo, UiTarget } from "@agentforge/common/rpc";
 import { api, setServerResolver } from "../lib/api";
 import {
   applyTheme,
@@ -17,11 +17,13 @@ import type {
   ProjectDocSummary,
   GitBranchInfo,
   Project,
+  ProjectThread,
   Task,
   TaskStatus,
   Thread,
   ThreadChatState,
 } from "../types";
+import { isProjectThread } from "../types";
 import {
   closePanel,
   loadThreadLayout,
@@ -70,8 +72,8 @@ export interface NewThreadPreset {
 }
 
 interface ServerThreads {
-  threads: Thread[];
-  archived: Thread[];
+  threads: ProjectThread[];
+  archived: ProjectThread[];
 }
 
 /** Every server's items in one list, in server order: local first, then as paired. */
@@ -131,9 +133,11 @@ interface AppState {
   /** The document filling the content pane, in the selected project. */
   activeDocId: string | null;
 
-  /** Every server's live threads, flattened. */
-  threads: Thread[];
-  archivedThreads: Thread[];
+  /** Every server's live project threads, flattened. */
+  threads: ProjectThread[];
+  archivedThreads: ProjectThread[];
+  /** The local server's system chat, once started. Never in `threads`. */
+  systemThread: Thread | null;
   initiativeActivityVersions: Record<string, number>;
   /** Tasks per thread, in board order. */
   tasksByThread: Record<string, Task[]>;
@@ -185,9 +189,16 @@ interface AppState {
   /** Creates an untitled document in `projectId` and opens it for editing. */
   createDoc: (projectId: string) => Promise<void>;
 
-  setThreads: (serverId: string, threads: Thread[], archivedThreads: Thread[]) => void;
+  setThreads: (
+    serverId: string,
+    threads: ProjectThread[],
+    archivedThreads: ProjectThread[],
+  ) => void;
   /** `serverId` defaults to the server of the thread's project. */
   upsertThread: (thread: Thread, serverId?: string) => void;
+  setSystemThread: (thread: Thread | null) => void;
+  /** Show Home, where the system chat is. */
+  openSystemChat: () => void;
   refreshInitiativeActivity: (coordinatorId: string) => void;
   setThreadTasks: (threadId: string, tasks: Task[]) => void;
   setChat: (threadId: string, state: ThreadChatState) => void;
@@ -213,6 +224,8 @@ interface AppState {
   unarchiveThread: (threadId: string) => Promise<void>;
   deleteThread: (threadId: string) => Promise<void>;
   openArchive: () => void;
+  /** Show a place the system chat asked for. */
+  navigate: (target: UiTarget) => void;
   closeArchive: () => void;
   openShell: (projectId: string) => void;
   closeShell: () => void;
@@ -290,6 +303,7 @@ export const useStore = create<AppState>((set, get) => {
     serverOfProject: {},
     servers: [],
     shellProjectId: null,
+    systemThread: null,
     tasksByThread: {},
     theme: initialAppearance.theme,
     threads: [],
@@ -318,6 +332,9 @@ export const useStore = create<AppState>((set, get) => {
         ]);
         get().setProjects(serverId, projects);
         get().setThreads(serverId, threads, archived);
+        if (serverId === LOCAL_SERVER_ID) {
+          get().setSystemThread(await api.system.thread());
+        }
         set((s) => ({ tasksByThread: { ...s.tasksByThread, ...groupTasks(tasks) } }));
       } catch (error) {
         fail(`Failed to load ${name}`)(error);
@@ -552,12 +569,15 @@ export const useStore = create<AppState>((set, get) => {
 
     upsertThread: (thread, serverId) =>
       set((s) => {
+        if (!isProjectThread(thread)) {
+          return (serverId ?? LOCAL_SERVER_ID) === LOCAL_SERVER_ID ? { systemThread: thread } : s;
+        }
         const owner = serverId ?? s.serverOfProject[thread.projectId];
         if (owner === undefined) {
           return s;
         }
         const current = s.threadsByServer[owner] ?? { archived: [], threads: [] };
-        let threads: Thread[];
+        let threads: ProjectThread[];
         if (thread.archivedAt !== null) {
           threads = current.threads.filter((t) => t.id !== thread.id);
         } else if (current.threads.some((t) => t.id === thread.id)) {
@@ -568,6 +588,10 @@ export const useStore = create<AppState>((set, get) => {
         const threadsByServer = { ...s.threadsByServer, [owner]: { ...current, threads } };
         return { threadsByServer, ...flattenThreads(s.servers, threadsByServer) };
       }),
+
+    setSystemThread: (systemThread) => set({ systemThread }),
+
+    openSystemChat: () => get().selectProject(null),
 
     setThreadTasks: (threadId, tasks) =>
       set((s) => ({ tasksByThread: { ...s.tasksByThread, [threadId]: tasks } })),
@@ -593,6 +617,11 @@ export const useStore = create<AppState>((set, get) => {
     setDiff: (threadId, diff) => set((s) => ({ diffs: { ...s.diffs, [threadId]: diff } })),
 
     openThread: (threadId, panel) => {
+      // The system chat lives on Home, not in the thread view.
+      if (threadId === get().systemThread?.id) {
+        get().openSystemChat();
+        return;
+      }
       set((s) => ({
         activeDocId: null,
         activeThreadId: threadId,
@@ -705,6 +734,42 @@ export const useStore = create<AppState>((set, get) => {
 
     closeArchive: () => set({ isArchiveOpen: false }),
 
+    navigate: (target) => {
+      const state = get();
+      if (target.page === "archive") {
+        state.openArchive();
+        return;
+      }
+      if (target.page === "settings") {
+        state.openSettings();
+        return;
+      }
+      // A page shows beneath the archive and shell overlays; clear them so it is seen.
+      set({ isArchiveOpen: false, shellProjectId: null });
+      switch (target.page) {
+        case "home":
+          state.openSystemChat();
+          break;
+        case "project":
+          state.selectProject(target.projectId);
+          break;
+        case "thread":
+          state.openThread(target.threadId, target.panel);
+          break;
+        case "initiative":
+          state.openInitiative(target.projectId, target.coordinatorId, target.assignmentId);
+          break;
+        case "doc":
+          state.openDoc(target.projectId, target.docId);
+          break;
+        case "new-thread": {
+          const { page: _page, ...preset } = target;
+          state.openNewThread(preset);
+          break;
+        }
+      }
+    },
+
     openShell: (projectId) => set({ shellProjectId: projectId }),
 
     closeShell: () => set({ shellProjectId: null }),
@@ -780,6 +845,9 @@ setServerResolver({
   },
   thread: (threadId) => {
     const state = useStore.getState();
+    if (threadId === state.systemThread?.id) {
+      return LOCAL_SERVER_ID;
+    }
     return requireServer(
       state.serverOfProject[findThread(state, threadId)?.projectId ?? ""],
       "thread",
@@ -787,7 +855,7 @@ setServerResolver({
   },
 });
 
-function findThread(state: AppState, threadId: string): Thread | undefined {
+function findThread(state: AppState, threadId: string): ProjectThread | undefined {
   return (
     state.threads.find((t) => t.id === threadId) ??
     state.archivedThreads.find((t) => t.id === threadId)
@@ -800,7 +868,7 @@ export const selectSelectedProject = (s: AppState): Project | null =>
     ? null
     : (s.projects.find((p) => p.id === s.selectedProjectId) ?? null);
 
-export const selectActiveThread = (s: AppState): Thread | null =>
+export const selectActiveThread = (s: AppState): ProjectThread | null =>
   s.activeThreadId === null ? null : (s.threads.find((t) => t.id === s.activeThreadId) ?? null);
 
 // Persist the split layout. Dragging a divider fires many updates; write once it settles.

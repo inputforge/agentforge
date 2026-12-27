@@ -38,7 +38,13 @@ test("project docs are shared through IPC and agent tools with isolated, attribu
   const dir = mkdtempSync(join(tmpdir(), "agentforge-project-docs-"));
   const broadcast = vi.fn();
   const projects = new ProjectService(broadcast);
-  const threads = new ThreadService(broadcast);
+  const threads = new ThreadService(broadcast, "/nonexistent/system");
+  const handlers = createHandlers({
+    projects,
+    // Nothing here reaches the server's own methods.
+    server: {} as ServerControl,
+    threads,
+  });
   const servers: AgentTools[] = [];
 
   function connect(id: string, projectId: string, planMode = false) {
@@ -63,7 +69,7 @@ test("project docs are shared through IPC and agent tools with isolated, attribu
       updatedAt: 1,
     } as const;
     threadStmts.insert(thread);
-    const tools = createAgentforgeTools(thread, threads);
+    const tools = createAgentforgeTools(thread, threads, { broadcast, handlers });
     servers.push(tools);
     return tools;
   }
@@ -81,12 +87,6 @@ test("project docs are shared through IPC and agent tools with isolated, attribu
         repoUrl: "",
       });
     }
-    const handlers = createHandlers({
-      projects,
-      // Nothing here reaches the server's own methods.
-      server: {} as ServerControl,
-      threads,
-    });
     const writer = connect("Writer", "project-a");
     const reviewer = connect("Reviewer", "project-a", true);
     const other = connect("Other project", "project-b");

@@ -5,7 +5,7 @@ import type { ChangeEvent, FormEvent } from "react";
 
 import { api } from "../../lib/api";
 import { useStore } from "../../store";
-import type { Task, Thread } from "../../types";
+import type { ProjectThread, Task } from "../../types";
 import { TaskSourceTag } from "../tasks/TaskSourceTag";
 import { TaskStatusButton } from "../tasks/TaskStatusButton";
 import { IssueImportModal } from "./IssueImportModal";
@@ -54,7 +54,7 @@ function TaskRow({ task }: { task: Task }) {
 }
 
 /** The thread's checklist: what the agent planned, what it tracks, what you added. */
-export function ThreadTasks({ thread }: { thread: Thread }) {
+export function ThreadTasks({ thread }: { thread: ProjectThread }) {
   const tasks = useStore((s) => s.tasksByThread[thread.id]) ?? NO_TASKS;
   const addNotification = useStore((s) => s.addNotification);
   const [title, setTitle] = useState("");

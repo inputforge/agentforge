@@ -1,3 +1,4 @@
+import { clsx } from "clsx";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -25,6 +26,8 @@ interface ThreadChatProps {
   assignment?: Pick<Thread, "id" | "title">;
   /** False where the page answers the coordinator's decision itself (the work queue). */
   showDecision?: boolean;
+  /** The composer floats as a glass bar the conversation scrolls beneath. */
+  floating?: boolean;
 }
 
 interface LocalTurn {
@@ -242,13 +245,22 @@ function buildTimeline(
 
 // ── Main Component ────────────────────────────────────────────────────────────
 
-export function ThreadChat({ threadId, assignment, showDecision = true }: ThreadChatProps) {
+export function ThreadChat({
+  threadId,
+  assignment,
+  showDecision = true,
+  floating,
+}: ThreadChatProps) {
   const acpState = useStore((s) => s.chats[threadId] ?? null);
   const initiative = useStore(
     (s) => s.threads.find((thread) => thread.id === threadId)?.initiative,
   );
   const agentType = useStore(
-    (s) => s.threads.find((thread) => thread.id === threadId)?.agentType ?? "claude-code",
+    (s) =>
+      (s.systemThread?.id === threadId
+        ? s.systemThread
+        : s.threads.find((thread) => thread.id === threadId)
+      )?.agentType ?? "claude-code",
   );
   const addNotification = useStore((s) => s.addNotification);
   const setChat = useStore((s) => s.setChat);
@@ -350,6 +362,33 @@ export function ThreadChat({ threadId, assignment, showDecision = true }: Thread
   // Prompts the backend has not placed yet (optimistic UI).
   const pendingTurns = useMemo(() => turns.filter((turn) => turn.seq === undefined), [turns]);
 
+  const composer = (
+    <ThreadComposer
+      floating={floating}
+      label="Message"
+      placeholder={
+        isRunning
+          ? acpState?.steerable
+            ? "Steer the running turn…"
+            : "Queue a message for when this turn ends…"
+          : assignment
+            ? "Message the coordinator about this assignment…"
+            : initiative
+              ? "Ask for progress, change scope, or review work…"
+              : "Message the agent…"
+      }
+      agentType={agentType}
+      configSource={threadId}
+      pickAttachments={pickAttachments}
+      config={acpState?.config}
+      preferredConfig={acpState?.preferredConfig}
+      loadConfig={loadConfig}
+      onSend={handleSend}
+      onStop={isRunning ? handleStop : undefined}
+      steers={!!acpState?.steerable}
+    />
+  );
+
   return (
     <div className="flex flex-col flex-1 w-full h-full">
       {showDecision && initiative?.decision && (
@@ -360,7 +399,10 @@ export function ThreadChat({ threadId, assignment, showDecision = true }: Thread
         />
       )}
       {/* Scrollable area */}
-      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto bg-canvas">
+      <div
+        ref={scrollRef}
+        className={clsx("flex-1 min-h-0 overflow-y-auto bg-canvas", floating && "flex flex-col")}
+      >
         <div className="mx-auto flex w-full max-w-180 flex-col gap-4 px-4 pt-6 pb-4">
           {timeline.length > 0 || pendingTurns.length > 0 ? (
             <div className="flex flex-col gap-4">
@@ -439,33 +481,19 @@ export function ThreadChat({ threadId, assignment, showDecision = true }: Thread
             </div>
           )}
         </div>
+        {/* Sticky rather than absolute: the conversation scrolls beneath it, and its end still clears it. */}
+        {floating && (
+          <div className="sticky bottom-0 mt-auto px-4 pb-4">
+            <div className="glass mx-auto max-w-180 transition-colors focus-within:border-accent">
+              {composer}
+            </div>
+          </div>
+        )}
       </div>
 
-      <div className="mx-auto w-full max-w-180 shrink-0 bg-canvas px-4 pb-4">
-        <ThreadComposer
-          label="Message"
-          placeholder={
-            isRunning
-              ? acpState?.steerable
-                ? "Steer the running turn…"
-                : "Queue a message for when this turn ends…"
-              : assignment
-                ? "Message the coordinator about this assignment…"
-                : initiative
-                  ? "Ask for progress, change scope, or review work…"
-                  : "Message the agent…"
-          }
-          agentType={agentType}
-          configSource={threadId}
-          pickAttachments={pickAttachments}
-          config={acpState?.config}
-          preferredConfig={acpState?.preferredConfig}
-          loadConfig={loadConfig}
-          onSend={handleSend}
-          onStop={isRunning ? handleStop : undefined}
-          steers={!!acpState?.steerable}
-        />
-      </div>
+      {!floating && (
+        <div className="mx-auto w-full max-w-180 shrink-0 bg-canvas px-4 pb-4">{composer}</div>
+      )}
     </div>
   );
 }

@@ -7,6 +7,7 @@ import { expect, test, vi } from "vitest";
 
 import type { CreateThreadInput } from "@agentforge/common/rpc";
 import { closeDb, initDb, projectStmts, taskStmts, threadStmts } from "../db/index.ts";
+import { createHandlers, type ServerControl } from "../api/handlers.ts";
 import { createAgentforgeTools } from "./agentforgeTools.ts";
 import {
   listInitiativeActivity,
@@ -14,6 +15,7 @@ import {
   recordInitiativeActivity,
 } from "./initiativeActivity.ts";
 import { projectDocs } from "./ProjectDocService.ts";
+import { ProjectService } from "./ProjectService.ts";
 import { taskService } from "./TaskService.ts";
 import { ThreadService } from "./ThreadService.ts";
 import { threadSessions, type AgentTools } from "./ThreadSessionManager.ts";
@@ -51,7 +53,12 @@ test("starts and reviews an initiative through chat tools", async () => {
   const dir = mkdtempSync(join(tmpdir(), "agentforge-initiative-"));
   const broadcast = vi.fn();
   const send = vi.spyOn(threadSessions, "send").mockResolvedValue("started");
-  const threads = new ThreadService(broadcast);
+  const threads = new ThreadService(broadcast, "/nonexistent/system");
+  const handlers = createHandlers({
+    projects: new ProjectService(broadcast),
+    server: {} as ServerControl,
+    threads,
+  });
   const servers: AgentTools[] = [];
   try {
     execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
@@ -87,7 +94,7 @@ test("starts and reviews an initiative through chat tools", async () => {
       prompt: "",
     } satisfies CreateThreadInput;
     const coordinator = await threads.create(input);
-    const tools = createAgentforgeTools(coordinator, threads);
+    const tools = createAgentforgeTools(coordinator, threads, { broadcast, handlers });
     servers.push(tools);
     const listed = await request(tools, "tools/list");
     if (!("result" in listed)) throw new Error("tools/list failed");
@@ -157,7 +164,7 @@ test("starts and reviews an initiative through chat tools", async () => {
       origin: delegation,
     });
 
-    const workerTools = createAgentforgeTools(worker, threads);
+    const workerTools = createAgentforgeTools(worker, threads, { broadcast, handlers });
     servers.push(workerTools);
     send.mockResolvedValueOnce("steered");
     expect(
@@ -312,7 +319,7 @@ test("starts and reviews an initiative through chat tools", async () => {
         origin: delegation,
       }),
     );
-    const verifierTools = createAgentforgeTools(verifier, threads);
+    const verifierTools = createAgentforgeTools(verifier, threads, { broadcast, handlers });
     servers.push(verifierTools);
     const verificationReport = { outcome: "passed", summary: "Checked committed importer output." };
     expect(await call(workerTools, "report_verification", verificationReport)).toMatchObject({

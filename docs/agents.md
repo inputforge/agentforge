@@ -50,7 +50,10 @@ Agents can use the tools directly from their turns.
   instead of a hidden subagent, so the helper appears on the board with its own chat,
   diff and shell. Messages name the sender and start an idle receiver or steer its
   active turn. If the receiver cannot accept steering, the tool returns an error.
-  A thread can block until others finish and read their final replies.
+  `wait_for_threads` returns the threads' status and latest replies. When the client
+  supplies an MCP progress token, it gets updates every 30 seconds and can wait up to
+  an hour (10 minutes by default). Without a token, each call waits at most 120 seconds.
+  If `finished` is false, call again for the threads still marked `busy`.
   Plan-mode threads can read and wait on other threads, but not start or message them.
 - **Delegation** — `spawn_agent` supports `worker` for implementation, `scout` for
   read-only research, and `verifier` for checking a worker’s commit in its existing checkout.

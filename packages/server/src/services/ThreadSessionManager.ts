@@ -42,7 +42,7 @@ import {
   initiativeIdForThread,
   recordInitiativeActivity,
 } from "./initiativeActivity.ts";
-import { initiativeInstructions } from "./initiativePrompts.ts";
+import { roleInstructions } from "./initiativePrompts.ts";
 import { decisionResponsePrompt, promptForAgent } from "./threadMessages.ts";
 
 const log = logger.child("threads");
@@ -235,9 +235,9 @@ class ThreadSessionManager {
     return this.starting.has(threadId) || this.sessions.get(threadId)?.turn != null;
   }
 
-  /** Resolves once the thread has no turn running or queued. */
-  whenIdle(threadId: string): Promise<void> {
-    if (!this.isBusy(threadId)) {
+  /** Resolves once the thread has no turn running or queued, or the caller stops waiting. */
+  whenIdle(threadId: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || !this.isBusy(threadId)) {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
@@ -246,7 +246,14 @@ class ThreadSessionManager {
         listeners = new Set();
         this.idleListeners.set(threadId, listeners);
       }
-      listeners.add(resolve);
+      const done = () => {
+        signal?.removeEventListener("abort", done);
+        listeners.delete(done);
+        if (!listeners.size) this.idleListeners.delete(threadId);
+        resolve();
+      };
+      listeners.add(done);
+      signal?.addEventListener("abort", done, { once: true });
     });
   }
 
@@ -632,9 +639,8 @@ class ThreadSessionManager {
     if (!listeners || this.isBusy(threadId)) {
       return;
     }
-    this.idleListeners.delete(threadId);
-    for (const resolve of listeners) {
-      resolve();
+    for (const done of listeners) {
+      done();
     }
   }
 
@@ -795,7 +801,7 @@ class ThreadSessionManager {
         : promptForAgent(text, origin);
       const prompt = await promptWithAttachments(message, attachments, session.supportsImages);
       const instructions =
-        thread && session.toolServer ? initiativeInstructions(thread, message) : undefined;
+        thread && session.toolServer ? roleInstructions(thread, message) : undefined;
       if (instructions && thread) {
         const initiativeId = initiativeIdForThread(thread);
         const hasHandoff =

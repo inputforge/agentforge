@@ -8,7 +8,7 @@ import { PANELS } from "../../lib/threadPanels";
 import { threadStatusView } from "../../lib/threadStatus";
 import { PANEL_ORDER, panelsIn, selectActiveThread, useStore } from "../../store";
 import type { ThreadPanel } from "../../store";
-import type { Thread } from "../../types";
+import type { ProjectThread } from "../../types";
 import { PaneActions, PaneBar, PaneHeading, PaneTitle } from "../layout/PaneBar";
 import { IconButton } from "../layout/IconButton";
 import { SplitHandle } from "../layout/SplitHandle";
@@ -25,7 +25,7 @@ const WORKER_PANELS: readonly ThreadPanel[] = ["tasks", "diff", "shell"];
 const COORDINATOR_PANELS: readonly ThreadPanel[] = ["initiative", "tasks"];
 const WORKTREE_COORDINATOR_PANELS: readonly ThreadPanel[] = ["initiative", ...WORKER_PANELS];
 
-function availablePanels(thread: Thread): readonly ThreadPanel[] {
+function availablePanels(thread: ProjectThread): readonly ThreadPanel[] {
   if (!thread.initiative) {
     return WORKER_PANELS;
   }
@@ -48,7 +48,7 @@ function PanelToggle({ panel }: { panel: ThreadPanel }) {
   );
 }
 
-function ThreadHeader({ thread }: { thread: Thread }) {
+function ThreadHeader({ thread }: { thread: ProjectThread }) {
   const closeThread = useStore((s) => s.closeThread);
   const openThread = useStore((s) => s.openThread);
   const coordinatorId = useStore(

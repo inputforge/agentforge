@@ -32,6 +32,9 @@ export function gitForThread(threadId: string): GitWorktreeManager {
   if (!thread) {
     throw new Error("thread not found");
   }
+  if (thread.projectId === null) {
+    throw new Error("The system chat has no repository.");
+  }
   return gitFor(thread.projectId);
 }
 

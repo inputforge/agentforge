@@ -48,6 +48,8 @@ interface ThreadComposerProps {
   onStop?: () => Promise<void>;
   /** With `onStop`: a message joins the running turn instead of waiting for it to end. */
   steers?: boolean;
+  /** Drawn by a surrounding floating bar: no frame of its own, and a shorter field. */
+  floating?: boolean;
 }
 
 function AttachmentChip({
@@ -98,6 +100,7 @@ export function ThreadComposer({
   requireText,
   sendLabel,
   steers,
+  floating,
 }: ThreadComposerProps) {
   const addNotification = useStore((s) => s.addNotification);
   const [text, setText] = useState(initialText);
@@ -263,13 +266,19 @@ export function ThreadComposer({
       aria-label={label}
       onSubmit={submit}
       onKeyDown={keyDown}
-      className="rounded border border-line-strong bg-raised transition-colors focus-within:border-accent"
+      className={clsx(
+        !floating &&
+          "rounded border border-line-strong bg-raised transition-colors focus-within:border-accent",
+      )}
     >
       <fieldset disabled={!!action} className="min-w-0">
         <textarea
           aria-label={label}
           required={requireText}
-          className="block min-h-24 max-h-64 w-full resize-y bg-transparent px-3 pt-3 pb-2 text-base text-fg outline-none placeholder:text-fg-faint"
+          className={clsx(
+            floating ? "min-h-12" : "min-h-24",
+            "block max-h-64 w-full resize-y bg-transparent px-3 pt-3 pb-2 text-base text-fg outline-none placeholder:text-fg-faint",
+          )}
           placeholder={placeholder}
           value={text}
           onChange={updateText}

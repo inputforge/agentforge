@@ -20,7 +20,7 @@ import type { ReactNode } from "react";
 
 import { api } from "../../lib/api";
 import { useStore } from "../../store";
-import type { GitBranchInfo, Thread } from "../../types";
+import type { GitBranchInfo, ProjectThread, Thread } from "../../types";
 import { AGENTS } from "../../lib/agents";
 import { IconButton } from "../layout/IconButton";
 import { Select } from "../ui/Select";
@@ -167,7 +167,7 @@ function AgentSection({ thread }: { thread: Thread }) {
   );
 }
 
-function GitSection({ thread, onShowDiff }: { thread: Thread; onShowDiff: () => void }) {
+function GitSection({ thread, onShowDiff }: { thread: ProjectThread; onShowDiff: () => void }) {
   const diff = useStore((s) => s.diffs[thread.id]);
   const branches = useStore((s) => s.branchesByProject[thread.projectId]) ?? NO_BRANCHES;
   const addNotification = useStore((s) => s.addNotification);
@@ -343,7 +343,7 @@ export function MetadataToggle() {
  * The thread's metadata panel: where it runs, which agent, its branch and changes, and the
  * git actions on them. A persistent box to the right of the chat.
  */
-export function ThreadMetadata({ thread }: { thread: Thread }) {
+export function ThreadMetadata({ thread }: { thread: ProjectThread }) {
   const showPanel = useStore((s) => s.showPanel);
   const showDiff = useCallback(() => showPanel("diff"), [showPanel]);
 

@@ -1,3 +1,4 @@
+import { clsx } from "clsx";
 import { FolderGit2, MessageSquarePlus, ClipboardList, Target } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 import type { ChangeEvent } from "react";
@@ -6,7 +7,7 @@ import { AGENT_TYPES } from "@agentforge/common/types";
 import { useAvailableCoordinatorProjects } from "../../hooks/useAvailableCoordinatorProjects";
 import { api } from "../../lib/api";
 import { useStore } from "../../store";
-import type { AgentType, Thread, ThreadMode } from "../../types";
+import type { AgentType, ProjectThread, ThreadMode } from "../../types";
 import { Select } from "../ui/Select";
 import type { SelectOption } from "../ui/Select";
 import type { AgentRailOption } from "./AgentPicker";
@@ -44,8 +45,8 @@ const PICKER = "w-auto min-w-0 max-w-48";
 
 const AGENT_RAIL: readonly AgentRailOption[] = AGENT_TYPES.map((value) => ({ value }));
 
-function lastUsedProject(threads: Thread[]): string | undefined {
-  let latest: Thread | undefined;
+function lastUsedProject(threads: ProjectThread[]): string | undefined {
+  let latest: ProjectThread | undefined;
   for (const thread of threads) {
     if (!latest || thread.updatedAt > latest.updatedAt) {
       latest = thread;
@@ -63,6 +64,7 @@ export function NewThreadForm({
   showHeading,
   autoFocus,
   allowEmpty,
+  floating,
   onCreated,
   onEscape,
 }: {
@@ -75,7 +77,9 @@ export function NewThreadForm({
   autoFocus?: boolean;
   /** Let a plain thread start without a first message. */
   allowEmpty?: boolean;
-  onCreated: (thread: Thread) => void;
+  /** A glass bar floating over the page, the pickers inside it. */
+  floating?: boolean;
+  onCreated: (thread: ProjectThread) => void;
   onEscape?: () => void;
 }) {
   const projects = useStore((s) => s.projects);
@@ -178,69 +182,75 @@ export function NewThreadForm({
       {showHeading && (
         <h1 className="mb-6 text-center text-lg font-semibold text-fg-strong">{heading}</h1>
       )}
-      <ThreadComposer
-        label={kind === "initiative" ? "Initiative goal" : "First message"}
-        placeholder={placeholder}
-        initialText={prompt}
-        autoFocus={autoFocus}
-        allowEmpty={allowEmpty && kind === "thread"}
-        requireText={kind === "initiative"}
-        sendLabel={send}
-        disabled={!canCreate}
-        agentType={agentType}
-        agents={AGENT_RAIL}
-        onAgentChange={setAgentType}
-        configSource={JSON.stringify([projectId, agentType, command])}
-        loadConfig={projectId && agentReady ? loadConfig : undefined}
-        pickAttachments={pickAttachments}
-        onSend={create}
-        onEscape={onEscape}
-      >
-        {agentType === "custom" && (
-          <input
-            aria-label="Custom ACP agent command"
-            className="field mx-3 mb-2 w-[calc(100%-1.5rem)]"
-            placeholder="ACP agent command, e.g. gemini --experimental-acp"
-            value={customCommand}
-            onChange={editCommand}
-            required
-          />
-        )}
-      </ThreadComposer>
-      <fieldset
-        disabled={creating}
-        className="mt-2 flex min-w-0 flex-wrap items-center gap-2 text-sm text-fg-muted"
-      >
-        {!lockProject && (
+      <div className={clsx(floating && "glass transition-colors focus-within:border-accent")}>
+        <ThreadComposer
+          floating={floating}
+          label={kind === "initiative" ? "Initiative goal" : "First message"}
+          placeholder={placeholder}
+          initialText={prompt}
+          autoFocus={autoFocus}
+          allowEmpty={allowEmpty && kind === "thread"}
+          requireText={kind === "initiative"}
+          sendLabel={send}
+          disabled={!canCreate}
+          agentType={agentType}
+          agents={AGENT_RAIL}
+          onAgentChange={setAgentType}
+          configSource={JSON.stringify([projectId, agentType, command])}
+          loadConfig={projectId && agentReady ? loadConfig : undefined}
+          pickAttachments={pickAttachments}
+          onSend={create}
+          onEscape={onEscape}
+        >
+          {agentType === "custom" && (
+            <input
+              aria-label="Custom ACP agent command"
+              className="field mx-3 mb-2 w-[calc(100%-1.5rem)]"
+              placeholder="ACP agent command, e.g. gemini --experimental-acp"
+              value={customCommand}
+              onChange={editCommand}
+              required
+            />
+          )}
+        </ThreadComposer>
+        <fieldset
+          disabled={creating}
+          className={clsx(
+            "flex min-w-0 flex-wrap items-center gap-2 text-sm text-fg-muted",
+            floating ? "border-t border-line p-2" : "mt-2",
+          )}
+        >
+          {!lockProject && (
+            <Select
+              compact
+              icon={FolderGit2}
+              label="Project"
+              placeholder="Choose a project"
+              className={PICKER}
+              value={projectId ?? null}
+              options={projectOptions}
+              onChange={chooseProject}
+            />
+          )}
           <Select
             compact
-            icon={FolderGit2}
-            label="Project"
-            placeholder="Choose a project"
+            icon={icon}
+            label="What to start"
             className={PICKER}
-            value={projectId ?? null}
-            options={projectOptions}
-            onChange={chooseProject}
+            value={kind}
+            options={kindOptions}
+            onChange={setChosenKind}
           />
-        )}
-        <Select
-          compact
-          icon={icon}
-          label="What to start"
-          className={PICKER}
-          value={kind}
-          options={kindOptions}
-          onChange={setChosenKind}
-        />
-        <CheckoutPicker
-          mode={mode}
-          onModeChange={setMode}
-          projectId={projectId}
-          defaultBase={project?.baseBranch}
-          startPoint={startPoint}
-          onStartPointChange={setStartPoint}
-        />
-      </fieldset>
+          <CheckoutPicker
+            mode={mode}
+            onModeChange={setMode}
+            projectId={projectId}
+            defaultBase={project?.baseBranch}
+            startPoint={startPoint}
+            onStartPointChange={setStartPoint}
+          />
+        </fieldset>
+      </div>
     </section>
   );
 }

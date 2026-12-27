@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo } from "react";
 import { useWorkQueue } from "../../hooks/useWorkQueue";
 import { api } from "../../lib/api";
 import { useStore } from "../../store";
-import type { Thread } from "../../types";
+import type { ProjectThread } from "../../types";
+import { ChatAside } from "../layout/ChatAside";
 import { IconButton } from "../layout/IconButton";
 import { ThreadChat } from "../thread/ThreadChat";
 import { InitiativeHandoffs } from "./InitiativeHandoffs";
@@ -19,7 +20,7 @@ export function OverviewWorkspace({
 }: {
   projectId: string;
   /** The project's live coordinators; never empty. */
-  initiatives: Thread[];
+  initiatives: ProjectThread[];
 }) {
   const allThreads = useStore((s) => s.threads);
   const archivedThreads = useStore((s) => s.archivedThreads);
@@ -85,10 +86,7 @@ export function OverviewWorkspace({
         <MilestoneList coordinator={coordinator} threads={threads} onOpenWorker={openWorker} />
         <InitiativeFeed key={coordinatorId} coordinator={coordinator} />
       </div>
-      <aside
-        aria-label="Coordinator chat"
-        className="flex w-[42%] min-w-76 max-w-144 shrink-0 min-h-0 flex-col border-l border-line bg-sidebar"
-      >
+      <ChatAside label="Coordinator chat">
         {focusedAssignment && (
           <div className="shrink-0 border-b border-line px-3 py-2">
             <div className="flex items-center gap-2">
@@ -122,7 +120,7 @@ export function OverviewWorkspace({
             showDecision={false}
           />
         </div>
-      </aside>
+      </ChatAside>
     </div>
   );
 }

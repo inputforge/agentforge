@@ -1,5 +1,6 @@
 import {
   BRIDGE_KEY,
+  LOCAL_SERVER_ID,
   type ClientArgs,
   type ClientMethod,
   type ClientResult,
@@ -13,6 +14,7 @@ import type {
   ServerArgs,
   ServerMethod,
   ServerResult,
+  StartSystemChatInput,
 } from "@agentforge/common/rpc";
 import type {
   AgentType,
@@ -188,6 +190,12 @@ export const api = {
       return { ...(await invoke(serverId, "shell.create", projectId)), serverId };
     },
     kill: (session: ShellSession) => invoke(session.serverId, "shell.kill", session.id),
+  },
+
+  /** The system chat runs on the local server only. */
+  system: {
+    start: (input: StartSystemChatInput) => invoke(LOCAL_SERVER_ID, "system.start", input),
+    thread: () => invoke(LOCAL_SERVER_ID, "system.thread"),
   },
 
   tasks: {

@@ -1,12 +1,12 @@
 import { milestonesOf } from "./milestones";
-import type { InitiativeDecision, Task, Thread } from "../types";
+import type { InitiativeDecision, ProjectThread, Task } from "../types";
 import { assignmentStatusView } from "./threadStatus";
 
 /** The row's leading mark: a status dot, or a check for a finished turn. */
 export type WorkMark = "running" | "waiting" | "error" | "done" | "update";
 
 export interface WorkItem {
-  thread: Thread;
+  thread: ProjectThread;
   mark: WorkMark;
   /** The state in words; finished turns go without. */
   label?: string;
@@ -26,7 +26,7 @@ export interface WorkQueueItems {
   /** Open to-dos agents handed the user, newest first. */
   userTasks: Task[];
   working: WorkItem[];
-  /** Idle threads, newest first: what agents finished. Unread ones are always listed. */
+  /** Idle threads, newest first: what agents finished. Unread and failed ones are always listed. */
   updates: WorkItem[];
 }
 
@@ -36,49 +36,43 @@ interface AttentionItem extends WorkItem {
 
 const UPDATES_LIMIT = 8;
 
-const ASSIGNMENT_MARK: Record<string, WorkMark> = {
-  blocked: "waiting",
-  failed: "error",
-  ready: "done",
-};
-
-function attentionItem(thread: Thread, coordinatorIds: Set<string>): AttentionItem | null {
+/**
+ * What an agent asked of the user through a tool: a worker's blocked report or a coordinator's
+ * decision. A turn that merely ended, however it reads, is an update, not a request.
+ */
+function attentionItem(thread: ProjectThread, coordinatorIds: Set<string>): AttentionItem | null {
   const assignment = thread.assignment;
   if (assignment && coordinatorIds.has(assignment.coordinatorId)) {
     const status = assignmentStatusView(thread);
-    if (status.state !== "failed" && status.state !== "blocked" && status.state !== "ready") {
-      return null;
-    }
-    return {
-      assignmentId: thread.id,
-      color: status.color,
-      coordinatorId: assignment.coordinatorId,
-      detail: status.state === "failed" ? assignment.brief : assignment.report?.summary,
-      label: status.label,
-      mark: ASSIGNMENT_MARK[status.state] ?? "waiting",
-      priority: status.priority + 1,
-      thread,
-    };
+    return status.state === "blocked"
+      ? {
+          assignmentId: thread.id,
+          color: status.color,
+          coordinatorId: assignment.coordinatorId,
+          detail: assignment.report?.summary,
+          label: status.label,
+          mark: "waiting",
+          priority: 1,
+          thread,
+        }
+      : null;
   }
-  const coordinatorId = thread.initiative ? thread.id : undefined;
-  if (thread.initiative?.decision) {
-    return {
-      color: "text-attention",
-      coordinatorId,
-      decision: thread.initiative.decision,
-      detail: thread.initiative.decision.question,
-      label: "Decision needed",
-      mark: "waiting",
-      priority: 0,
-      thread,
-    };
-  }
-  return thread.status === "error"
-    ? { color: "text-danger", coordinatorId, label: "Failed", mark: "error", priority: 1, thread }
+  const decision = thread.initiative?.decision;
+  return decision
+    ? {
+        color: "text-attention",
+        coordinatorId: thread.id,
+        decision,
+        detail: decision.question,
+        label: "Decision needed",
+        mark: "waiting",
+        priority: 0,
+        thread,
+      }
     : null;
 }
 
-function openUserTasks(threads: Thread[], tasksByThread: Record<string, Task[]>): Task[] {
+function openUserTasks(threads: ProjectThread[], tasksByThread: Record<string, Task[]>): Task[] {
   return threads
     .flatMap((thread) => tasksByThread[thread.id] ?? [])
     .filter((task) => task.assignee === "user" && task.status !== "done")
@@ -90,7 +84,7 @@ function openUserTasks(threads: Thread[], tasksByThread: Record<string, Task[]>)
  * when they need you; otherwise the initiative's row stands for them.
  */
 export function workQueueItems(
-  threads: Thread[],
+  threads: ProjectThread[],
   tasksByThread: Record<string, Task[]>,
 ): WorkQueueItems {
   const coordinatorIds = new Set(
@@ -101,7 +95,7 @@ export function workQueueItems(
       .filter((thread) => thread.status === "running")
       .map((thread) => thread.assignment?.coordinatorId),
   );
-  const initiativeItem = (thread: Thread) => {
+  const initiativeItem = (thread: ProjectThread) => {
     const milestones = milestonesOf(tasksByThread[thread.id] ?? []);
     const done = milestones.filter((task) => task.status === "done").length;
     const next =
@@ -126,10 +120,21 @@ export function workQueueItems(
       );
       continue;
     }
+    const base = { thread, ...(thread.initiative ? initiativeItem(thread) : {}) };
+    if (thread.status === "error") {
+      // A failure is how a turn ended, not something an agent asked of you.
+      updates.push({
+        ...base,
+        color: "text-danger",
+        label: "Failed",
+        mark: "error",
+        unread: thread.unread,
+      });
+      continue;
+    }
     if (coordinatorIds.has(thread.assignment?.coordinatorId ?? "")) {
       continue;
     }
-    const base = { thread, ...(thread.initiative ? initiativeItem(thread) : {}) };
     if (thread.status === "running" || coordinatorsWithRunningWorkers.has(thread.id)) {
       working.push({ ...base, color: "text-running", label: "Working", mark: "running" });
     } else {
@@ -142,7 +147,9 @@ export function workQueueItems(
   // oxlint-enable unicorn/no-array-sort
   return {
     needsYou,
-    updates: updates.filter((item, index) => item.unread || index < UPDATES_LIMIT),
+    updates: updates.filter(
+      (item, index) => item.unread || item.mark === "error" || index < UPDATES_LIMIT,
+    ),
     userTasks: openUserTasks(threads, tasksByThread),
     working,
   };

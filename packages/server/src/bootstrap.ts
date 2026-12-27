@@ -6,6 +6,8 @@
  * sink before calling this. `dataDir` is explicit because a packaged app's cwd is `/`.
  */
 
+import { join } from "node:path";
+
 import type { ServerHandlers } from "@agentforge/common/rpc";
 import { initDb, threadStmts } from "./db/index.ts";
 import {
@@ -67,9 +69,12 @@ async function teardown(): Promise<void> {
 }
 
 export async function startBackend(opts: StartBackendOptions): Promise<Backend> {
-  const threads = new ThreadService(broadcastNotification);
+  const threads = new ThreadService(broadcastNotification, join(opts.dataDir, "system"));
   const projects = new ProjectService(broadcastNotification);
-  threadSessions.provideTools((thread) => createAgentforgeTools(thread, threads));
+  const handlers = createHandlers({ projects, server: opts.server, threads });
+  threadSessions.provideTools((thread) =>
+    createAgentforgeTools(thread, threads, { broadcast: broadcastNotification, handlers }),
+  );
 
   initDb(opts.dataDir);
   gitWatcher.init(broadcastNotification);
@@ -81,7 +86,7 @@ export async function startBackend(opts: StartBackendOptions): Promise<Backend> 
   let shutdownPromise: Promise<void> | null = null;
 
   return {
-    handlers: createHandlers({ projects, server: opts.server, threads }),
+    handlers,
     shutdown: () => {
       shutdownPromise ??= teardown();
       return shutdownPromise;

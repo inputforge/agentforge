@@ -28,6 +28,7 @@ import type {
   Project,
   ProjectDoc,
   ProjectDocSummary,
+  ProjectThread,
   PromptAttachment,
   PromptOptions,
   Task,
@@ -35,14 +36,17 @@ import type {
   Thread,
   ThreadChatState,
   ThreadMode,
+  ThreadPanel,
 } from "./types.ts";
 
 // ─── Events (server → client) ─────────────────────────────────────────────────
 
 export type ServerEvent =
   | { type: "thread-updated"; thread: Thread }
+  /** The system chat started (or was deleted: null). Later changes arrive as thread-updated. */
+  | { type: "system-updated"; thread: Thread | null }
   /** The full live (non-archived) thread list. Sent when threads appear or disappear. */
-  | { type: "threads-sync"; threads: Thread[]; archivedThreads: Thread[] }
+  | { type: "threads-sync"; threads: ProjectThread[]; archivedThreads: ProjectThread[] }
   /** Every task of one thread, in board order. */
   | { type: "tasks-updated"; threadId: string; tasks: Task[] }
   | { type: "doc-updated"; doc: ProjectDocSummary }
@@ -54,7 +58,21 @@ export type ServerEvent =
   | { type: "branches-updated"; projectId: string }
   | { type: "devices-updated"; devices: PairedDevice[] }
   /** The server was renamed or its remote access changed. */
-  | { type: "server-updated"; info: ServerInfo };
+  | { type: "server-updated"; info: ServerInfo }
+  /** The system chat asks the local server's window to show something. */
+  | { type: "navigate"; target: UiTarget };
+
+/** A place in the app's UI. */
+export type UiTarget =
+  | { page: "home" }
+  | { page: "project"; projectId: string }
+  | { page: "thread"; threadId: string; panel?: ThreadPanel }
+  | { page: "initiative"; projectId: string; coordinatorId: string; assignmentId?: string }
+  | { page: "doc"; projectId: string; docId: string }
+  /** The new-thread form, filled in for the user to review and send. */
+  | { page: "new-thread"; projectId?: string; prompt?: string; planMode?: boolean }
+  | { page: "archive" }
+  | { page: "settings" };
 
 // ─── Method surface (client → server) ──────────────────────────────────────────
 
@@ -71,6 +89,13 @@ export interface CreateThreadInput extends PromptOptions {
   coordinator?: boolean;
   /** Worktree threads: a Git ref or commit to fork from. Defaults to the project's base branch. */
   baseBranch?: string;
+}
+
+/** Starts the system chat: an agent that works across projects from Home. */
+export interface StartSystemChatInput extends PromptOptions {
+  prompt: string;
+  agentType: AgentType;
+  customCommand?: string;
 }
 
 export interface MoveToWorktreeOptions {
@@ -200,6 +225,11 @@ export interface ServerMethods {
   "server.rename": (name: string) => ServerInfo;
 
   "shell.create": (projectId: string) => { id: string; cwd: string };
+
+  /** The live system chat, if one was started. */
+  "system.thread": () => Thread | null;
+  /** Start the system chat. Rejects while one is live; delete it to start over. */
+  "system.start": (input: StartSystemChatInput) => Thread;
   "shell.kill": (id: string) => void;
 
   "tasks.create": (data: { threadId: string; title: string; notes?: string }) => Task;
@@ -227,7 +257,7 @@ export interface ServerMethods {
   "threads.answerDecision": (id: string, decisionId: string, answer: DecisionAnswer) => void;
   "threads.archive": (id: string) => Thread;
   "threads.commit": (id: string) => void;
-  "threads.create": (input: CreateThreadInput) => Thread;
+  "threads.create": (input: CreateThreadInput) => ProjectThread;
   "threads.createShell": (id: string) => { id: string; cwd: string };
   /** Stop the agent, remove the worktree and forget the thread. */
   "threads.delete": (id: string) => void;
@@ -237,8 +267,8 @@ export interface ServerMethods {
   "threads.getChat": (id: string) => ThreadChatState;
   "threads.getDiff": (id: string) => DiffResult;
   "threads.interrupt": (id: string) => void;
-  "threads.list": () => Thread[];
-  "threads.listArchived": () => Thread[];
+  "threads.list": () => ProjectThread[];
+  "threads.listArchived": () => ProjectThread[];
   "threads.listComments": (id: string) => DiffComment[];
   "threads.markRead": (id: string) => void;
   "threads.config": (id: string) => AgentConfigOption[] | null;
@@ -307,6 +337,8 @@ export const SERVER_METHOD_NAMES: readonly ServerMethod[] = [
   "server.setRemoteAccess",
   "shell.create",
   "shell.kill",
+  "system.start",
+  "system.thread",
   "tasks.create",
   "tasks.delete",
   "tasks.importIssues",

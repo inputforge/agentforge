@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import type { ReactNode } from "react";
 
-import { BRIDGE_KEY, type ClientEvent } from "@agentforge/common/ipc";
+import { BRIDGE_KEY, LOCAL_SERVER_ID, type ClientEvent } from "@agentforge/common/ipc";
 import type { ServerEvent } from "@agentforge/common/rpc";
 import { api } from "../lib/api";
 import { useStore } from "../store";
@@ -41,6 +41,20 @@ function handleEvent(serverId: string, event: ServerEvent): void {
         void api.threads.markRead(event.thread.id).catch(() => {
           /* stays unread until the next open */
         });
+      }
+      break;
+    }
+    case "navigate": {
+      // Only the local server's system chat drives this window; a server this one is paired
+      // to as a remote has no say over it.
+      if (serverId === LOCAL_SERVER_ID) {
+        store.navigate(event.target);
+      }
+      break;
+    }
+    case "system-updated": {
+      if (serverId === LOCAL_SERVER_ID) {
+        store.setSystemThread(event.thread);
       }
       break;
     }

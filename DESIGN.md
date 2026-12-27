@@ -169,6 +169,9 @@ Reading surfaces:
   `rounded-full` only for status dots and avatars. Rows, bars, panes and splits stay square.
 - **Depth** comes from surface steps and hairlines. The only shadow is `shadow-overlay`, on
   floating layers.
+- **Glass**: a floating layer that content scrolls beneath (the composer bars on Home, a
+  project overview and the system chat) is `glass`: a translucent `overlay` with a backdrop
+  blur, `rounded-lg` and `shadow-overlay`. Popovers and dialogs stay opaque.
 - **Motion**: 100–150ms ease-out for hover and open/close; 250ms for drawers. Running dots
   pulse. Nothing else animates.
 
@@ -211,11 +214,13 @@ The app icon is `build/icon.svg` (the logo on a dark tile), rendered to `build/i
   on you ("Nothing needs you" / "3 waiting on you", `text-xl`, the one place outside a
   document `h1` that uses it) with count tags (running, failed, your tasks, done today;
   zero counts are left out), then the composer (`NewThreadForm`), then the work queue
-  (`WorkQueue`): Waiting on you (decisions, failures, worker reports; three, then "Show
-  all"), Your tasks (to-dos agents handed you), In progress, Updates (finished turns,
-  unread in `fg-strong`). Every row is a status mark, the title, a meta line (state ·
-  project · agent, `text-xs`), the age and a chevron. The first decision opens in place and
-  its options take number keys; `c` focuses the composer. With no threads the composer is
+  (`WorkQueue`): Waiting on you (only what an agent raised through a tool: a coordinator's
+  decision or a worker's blocked report, never a turn's final reply; three, then "Show
+  all"), Your tasks (to-dos agents handed you), In progress, Updates (finished turns and
+  failures, unread in `fg-strong`). Every row is a status mark, the title, a meta line (state ·
+  project · agent, `text-xs`), the age and a chevron. The first decision opens in place;
+  its options are one bordered stack of full-width rows (label, then description) and take
+  number keys; `c` focuses the composer. With no threads the composer is
   centred and is the page. Home never shows one initiative's chat or milestones; opening
   an initiative goes to its project overview.
 - **Project overview** is Home scoped to the project until it has an initiative. Then the

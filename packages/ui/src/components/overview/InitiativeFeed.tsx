@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { api } from "../../lib/api";
 import { useStore } from "../../store";
-import type { InitiativeActivity, InitiativeActivityPage, Thread } from "../../types";
+import type { InitiativeActivity, InitiativeActivityPage, ProjectThread } from "../../types";
 
 const LABELS: Record<InitiativeActivity["kind"], string> = {
   assignment: "Assignment",
@@ -76,7 +76,7 @@ function ActivityRow({ entry, projectId }: { entry: InitiativeActivity; projectI
   );
 }
 
-export function InitiativeFeed({ coordinator }: { coordinator: Thread }) {
+export function InitiativeFeed({ coordinator }: { coordinator: ProjectThread }) {
   const revision = useStore((s) => s.initiativeActivityVersions[coordinator.id]);
   const [cursors, setCursors] = useState<number[]>([]);
   const before = cursors.at(-1);

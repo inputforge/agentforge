@@ -11,6 +11,7 @@ import m009 from "./009_initiative_handoffs.ts";
 import m010 from "./010_paired_devices.ts";
 import m011 from "./011_task_assignee.ts";
 import m012 from "./012_device_secrets.ts";
+import m013 from "./013_system_thread.ts";
 
 export const migrations: Migration[] = [
   m001,
@@ -25,4 +26,5 @@ export const migrations: Migration[] = [
   m010,
   m011,
   m012,
+  m013,
 ];

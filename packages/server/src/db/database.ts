@@ -12,6 +12,7 @@ import type {
   Project,
   ProjectDoc,
   ProjectDocSummary,
+  ProjectThread,
   Task,
   Thread,
 } from "@agentforge/common/types";
@@ -100,11 +101,17 @@ export function initDb(dataDir: string): void {
 
   database.exec("PRAGMA journal_mode = WAL;");
   database.exec("PRAGMA synchronous = NORMAL;");
-  database.exec("PRAGMA foreign_keys = ON;");
   database.exec("PRAGMA busy_timeout = 10000;");
 
+  // Off while migrating, as SQLite's table-rebuild procedure requires: dropping a parent
+  // table would otherwise cascade into its children. Checked once the schema is final.
+  database.exec("PRAGMA foreign_keys = OFF;");
   const runner = new MigrationRunner(new SqliteAdapter(database));
   runner.run(migrations);
+  if (database.prepare("PRAGMA foreign_key_check").all().length > 0) {
+    throw new Error("Database migration left dangling foreign keys");
+  }
+  database.exec("PRAGMA foreign_keys = ON;");
 }
 
 /** Close the database and drop every cached statement. */
@@ -423,23 +430,32 @@ export const threadStmts = {
   setVerification: (id: string, verification: AssignmentVerification): void => {
     q("UPDATE threads SET verification = ? WHERE id = ?").run(JSON.stringify(verification), id);
   },
-  /** Live threads, most recently active first. */
-  list: (): Thread[] =>
+  /** Live project threads, most recently active first. The system chat is not one. */
+  list: (): ProjectThread[] =>
     q<RawThread>(
-      `SELECT ${THREAD_COLS} FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC`,
+      `SELECT ${THREAD_COLS} FROM threads
+       WHERE archived_at IS NULL AND project_id IS NOT NULL ORDER BY updated_at DESC`,
     )
       .all()
-      .map(mapThread),
-  listArchived: (): Thread[] =>
+      .map(mapThread) as ProjectThread[],
+  listArchived: (): ProjectThread[] =>
     q<RawThread>(
-      `SELECT ${THREAD_COLS} FROM threads WHERE archived_at IS NOT NULL ORDER BY archived_at DESC`,
+      `SELECT ${THREAD_COLS} FROM threads
+       WHERE archived_at IS NOT NULL AND project_id IS NOT NULL ORDER BY archived_at DESC`,
     )
       .all()
-      .map(mapThread),
-  listByProject: (projectId: string): Thread[] =>
+      .map(mapThread) as ProjectThread[],
+  listByProject: (projectId: string): ProjectThread[] =>
     q<RawThread>(`SELECT ${THREAD_COLS} FROM threads WHERE project_id = ?`)
       .all(projectId)
-      .map(mapThread),
+      .map(mapThread) as ProjectThread[],
+  /** The live system chat: the one thread with no project. */
+  system: (): Thread | null => {
+    const row = q<RawThread>(
+      `SELECT ${THREAD_COLS} FROM threads WHERE project_id IS NULL AND archived_at IS NULL LIMIT 1`,
+    ).get();
+    return row ? mapThread(row) : null;
+  },
   hasActiveCoordinator: (projectId: string): boolean =>
     q(
       "SELECT 1 FROM threads WHERE project_id = ? AND initiative_goal IS NOT NULL AND archived_at IS NULL LIMIT 1",

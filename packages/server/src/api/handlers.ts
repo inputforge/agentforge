@@ -298,6 +298,9 @@ export function createHandlers({ threads, projects, server }: HandlerDeps): Serv
       killShellSession(id);
     },
 
+    "system.start": (input) => threads.startSystemChat(input),
+    "system.thread": () => threadStmts.system(),
+
     "tasks.create": (data) =>
       taskService.create(requireThread(data?.threadId).id, {
         notes: data.notes,

@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 
 import { z } from "zod";
 
-import type { CreateThreadInput, MoveToWorktreeOptions, ServerEvent } from "@agentforge/common/rpc";
-import { AGENT_TYPES } from "@agentforge/common/types";
+import type {
+  CreateThreadInput,
+  MoveToWorktreeOptions,
+  ServerEvent,
+  StartSystemChatInput,
+} from "@agentforge/common/rpc";
+import { AGENT_TYPES, isProjectThread } from "@agentforge/common/types";
 import type {
   AgentConfigChoice,
   AgentType,
@@ -14,6 +20,7 @@ import type {
   DecisionResponseMetadata,
   PromptOrigin,
   PromptOptions,
+  ProjectThread,
   Task,
   Thread,
   ThreadMode,
@@ -81,18 +88,37 @@ function requireLiveThread(id: string): Thread {
   return thread;
 }
 
+export function requireProjectThread(id: string): ProjectThread {
+  const thread = requireThread(id);
+  if (!isProjectThread(thread)) {
+    throw new Error("The system chat works in no project.");
+  }
+  return thread;
+}
+
+function requireLiveProjectThread(id: string): ProjectThread {
+  requireLiveThread(id);
+  return requireProjectThread(id);
+}
+
+function validatedAgent(agentType: AgentType): void {
+  if (!AGENT_TYPES.includes(agentType)) {
+    throw new Error(`agentType must be one of: ${AGENT_TYPES.join(", ")}`);
+  }
+}
+
 function requireOpenCoordinatorSlot(projectId: string): void {
   if (threadStmts.hasActiveCoordinator(projectId)) {
     throw new Error("This project already has an active coordinator.");
   }
 }
 
-function requireWorktreeThread(id: string): Thread & { branch: string; baseBranch: string } {
-  const thread = requireLiveThread(id);
+function requireWorktreeThread(id: string): ProjectThread & { branch: string; baseBranch: string } {
+  const thread = requireLiveProjectThread(id);
   if (thread.mode !== "worktree" || !thread.branch || !thread.baseBranch) {
     throw new Error("This thread has no worktree branch.");
   }
-  return thread as Thread & { branch: string; baseBranch: string };
+  return thread as ProjectThread & { branch: string; baseBranch: string };
 }
 
 /** First sentence or line of the prompt, whichever is shorter, clipped. */
@@ -113,19 +139,62 @@ export function titleFromPrompt(prompt: string): string {
 export class ThreadService {
   private readonly answeringDecisions = new Set<string>();
 
-  constructor(private broadcast: BroadcastFn) {}
+  /** `systemDir` is where the system chat's agent runs: it has no checkout of its own. */
+  constructor(
+    private broadcast: BroadcastFn,
+    private systemDir: string,
+  ) {}
+
+  async startSystemChat(input: StartSystemChatInput): Promise<Thread> {
+    validatedAgent(input?.agentType);
+    const prompt = input.prompt?.trim() ?? "";
+    const attachments = await validateAttachments(input.attachments);
+    if (!prompt && attachments.length === 0) {
+      throw new Error("message or attachment is required");
+    }
+    const config = validatedConfig(input.config);
+    const command = buildCommand(input.agentType, input.customCommand);
+    if (threadStmts.system()) {
+      throw new Error("The system chat is already running.");
+    }
+    mkdirSync(this.systemDir, { recursive: true });
+
+    const now = Date.now();
+    const thread: Thread = {
+      agentType: input.agentType,
+      archivedAt: null,
+      assignment: null,
+      baseBranch: null,
+      branch: null,
+      command,
+      createdAt: now,
+      cwd: this.systemDir,
+      id: randomUUID(),
+      initiative: null,
+      mode: "local",
+      planMode: false,
+      projectId: null,
+      sessionId: null,
+      status: "idle",
+      title: titleFromPrompt(prompt),
+      unread: false,
+      updatedAt: now,
+    };
+    threadStmts.insert(thread);
+    this.broadcast({ thread, type: "system-updated" });
+    this.sendInBackground(thread, prompt, { kind: "user" }, { attachments, config });
+    return thread;
+  }
 
   async create(
     input: CreateThreadInput,
     collaboration?: Delegation | AssignmentVerification,
     origin: PromptOrigin = { kind: "user" },
-  ): Promise<Thread> {
+  ): Promise<ProjectThread> {
     const verification = collaboration && "workerId" in collaboration ? collaboration : undefined;
     const delegation = collaboration && "brief" in collaboration ? collaboration : undefined;
     const project = requireProject(input?.projectId);
-    if (!AGENT_TYPES.includes(input.agentType)) {
-      throw new Error(`agentType must be one of: ${AGENT_TYPES.join(", ")}`);
-    }
+    validatedAgent(input.agentType);
     if (!MODES.includes(input.mode)) {
       throw new Error(`mode must be one of: ${MODES.join(", ")}`);
     }
@@ -164,7 +233,7 @@ export class ThreadService {
     }
 
     const now = Date.now();
-    const thread: Thread = {
+    const thread: ProjectThread = {
       agentType: input.agentType,
       archivedAt: null,
       assignment: delegation ? { ...delegation, report: null } : null,
@@ -317,7 +386,7 @@ export class ThreadService {
   }
 
   startInitiative(id: string, goal: string, title?: string): Thread {
-    const thread = requireLiveThread(id);
+    const thread = requireLiveProjectThread(id);
     if (thread.planMode || thread.assignment || thread.verification || thread.initiative) {
       throw new Error(
         "Start an initiative from a standard thread with no existing initiative or assignment.",
@@ -335,7 +404,7 @@ export class ThreadService {
   }
 
   requireCoordinator(id: string) {
-    const thread = requireLiveThread(id);
+    const thread = requireLiveProjectThread(id);
     if (!thread.initiative) {
       throw new Error("Ask the initiative coordinator, or start an initiative in this chat first.");
     }
@@ -497,7 +566,7 @@ export class ThreadService {
   }
 
   async archive(id: string): Promise<Thread> {
-    const thread = requireThread(id);
+    const thread = requireProjectThread(id);
     gitWatcher.unwatchThread(thread.id);
     await threadSessions.stop(thread.id);
     if (threadStmts.archive(thread.id, Date.now()).changes === 0) {
@@ -508,7 +577,7 @@ export class ThreadService {
   }
 
   async unarchive(id: string): Promise<Thread> {
-    const thread = requireThread(id);
+    const thread = requireProjectThread(id);
     if (thread.archivedAt === null) {
       throw new Error("thread is not archived");
     }
@@ -534,13 +603,17 @@ export class ThreadService {
     const thread = requireThread(id);
     gitWatcher.unwatchThread(id);
     await threadSessions.discard(id);
-    if (thread.mode === "worktree") {
+    if (thread.mode === "worktree" && isProjectThread(thread)) {
       await new GitWorktreeManager(requireProject(thread.projectId).localPath).removeWorktree(
         thread.cwd,
       );
     }
     threadStmts.delete(id);
-    this.syncThreads();
+    if (isProjectThread(thread)) {
+      this.syncThreads();
+    } else {
+      this.broadcast({ thread: null, type: "system-updated" });
+    }
   }
 
   rename(id: string, title: string): Thread {
@@ -582,7 +655,7 @@ export class ThreadService {
    * continues in a forked session rooted at the new cwd.
    */
   async moveToWorktree(id: string, options?: MoveToWorktreeOptions): Promise<Thread> {
-    const thread = requireLiveThread(id);
+    const thread = requireLiveProjectThread(id);
     if (thread.verification) {
       throw new Error("This verifier uses its assigned checkout.");
     }

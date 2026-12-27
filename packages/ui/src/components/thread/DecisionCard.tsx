@@ -71,23 +71,27 @@ export function DecisionCard({
       ) : (
         <fieldset className="min-w-0 space-y-2" disabled={sending}>
           {decision.options.length > 0 && (
-            <div className="flex flex-wrap gap-2">
+            // One stacked group, every option full width: labels and descriptions wrap instead
+            // of leaving a ragged row of buttons sized to their text.
+            <div className="divide-y divide-line overflow-hidden rounded border border-line bg-raised">
               {options.map((option, index) => (
                 <button
                   key={option.id}
                   type="button"
-                  className="btn-secondary h-auto min-h-6 max-w-full flex-col items-start gap-1 py-1 text-left wrap-break-word disabled:opacity-40"
+                  className="flex w-full items-start gap-3 px-3 py-2 text-left transition-colors not-disabled:hover:bg-hover disabled:opacity-40"
                   onClick={() => void answer({ optionId: option.id })}
                 >
-                  <span className="flex items-center gap-2">
-                    {shortcuts && index < 9 && (
-                      <kbd className="tag bg-hover font-sans text-fg-muted">{index + 1}</kbd>
-                    )}
-                    {option.label}
-                  </span>
-                  {option.description && (
-                    <span className="text-fg-faint">{option.description}</span>
+                  {shortcuts && index < 9 && (
+                    <kbd className="tag shrink-0 bg-hover font-sans text-fg-muted">{index + 1}</kbd>
                   )}
+                  <span className="min-w-0 flex-1">
+                    <span className="block wrap-break-word text-fg-strong">{option.label}</span>
+                    {option.description && (
+                      <span className="block wrap-break-word text-fg-muted">
+                        {option.description}
+                      </span>
+                    )}
+                  </span>
                 </button>
               ))}
             </div>

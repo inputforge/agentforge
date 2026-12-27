@@ -1,5 +1,6 @@
-/** A thread view side panel. Chat is the main pane and is never a panel. */
-export type ThreadPanel = "diff" | "shell" | "tasks" | "initiative";
+import type { ThreadPanel } from "@agentforge/common/types";
+
+export type { ThreadPanel };
 
 /** Where a panel docks: the right of the chat (vsplit) or below it (hsplit). */
 export type Dock = "right" | "bottom";

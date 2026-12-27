@@ -2,13 +2,13 @@ import { useCallback } from "react";
 
 import { useStore } from "../../store";
 import type { NewThreadPreset } from "../../store";
-import type { Thread } from "../../types";
+import type { ProjectThread } from "../../types";
 import { NewThreadForm } from "./NewThreadForm";
 
 export function NewThreadPage({ preset }: { preset: NewThreadPreset }) {
   const close = useStore((s) => s.closeNewThread);
   const handleCreated = useCallback(
-    (thread: Thread) => {
+    (thread: ProjectThread) => {
       const store = useStore.getState();
       if (store.newThreadPreset !== preset) {
         return;

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { Thread, ThreadChatState } from "@agentforge/common/types";
-import { initiativeInstructions } from "./initiativePrompts.ts";
+import { roleInstructions } from "./initiativePrompts.ts";
 import { lastReply, promptForAgent, recentTurns } from "./threadMessages.ts";
 
 const sender = { id: "th-1", title: "Refactor auth" } as Thread;
@@ -51,12 +51,12 @@ describe("thread prompts", () => {
       ...sender,
       initiative: { decision: null, goal: "Ship the import" },
     };
-    expect(initiativeInstructions(coordinator, "Ship the import")).not.toContain("Ship the import");
-    const followup = initiativeInstructions(coordinator, "How is it going?");
+    expect(roleInstructions(coordinator, "Ship the import")).not.toContain("Ship the import");
+    const followup = roleInstructions(coordinator, "How is it going?");
     expect(followup).toContain("Goal: Ship the import");
     expect(followup).toContain("one to three short bullets");
     expect(followup).not.toContain("How is it going?");
-    expect(initiativeInstructions(sender, "How is it going?")).toBeUndefined();
+    expect(roleInstructions(sender, "How is it going?")).toBeUndefined();
   });
 });
 

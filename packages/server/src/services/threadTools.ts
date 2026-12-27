@@ -1,7 +1,7 @@
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
-import type { AgentType, Thread } from "@agentforge/common/types";
+import type { AgentType, ProjectThread, Thread } from "@agentforge/common/types";
 import { projectStmts, taskStmts, threadStmts } from "../db/index.ts";
 import { activityThread, recordInitiativeActivity } from "./initiativeActivity.ts";
 import { registerInitiativeTools } from "./initiativeTools.ts";
@@ -13,6 +13,8 @@ import { threadSessions } from "./ThreadSessionManager.ts";
 import { MAX_WAIT_SECONDS, TurnWaits } from "./turnWaits.ts";
 
 const DEFAULT_WAIT_SECONDS = 600;
+const MAX_SILENT_WAIT_SECONDS = 120;
+const PROGRESS_INTERVAL_SECONDS = 30;
 
 const waits = new TurnWaits();
 
@@ -28,7 +30,7 @@ function briefThread(thread: Thread, self: string) {
     branch: thread.branch,
     mode: thread.mode,
     planMode: thread.planMode,
-    project: projectStmts.get.get(thread.projectId)?.name ?? thread.projectId,
+    project: thread.projectId && (projectStmts.get.get(thread.projectId)?.name ?? thread.projectId),
     projectId: thread.projectId,
     self: thread.id === self,
     status: statusOf(thread),
@@ -52,7 +54,10 @@ const spawnAgentInput = z
         .optional()
         .describe("Git ref or commit. Defaults to the project's base branch"),
       mode: z.enum(["worktree", "local"]).optional().describe("Defaults to worktree"),
-      projectId: z.string().optional().describe("Defaults to this thread's project"),
+      projectId: z
+        .string()
+        .optional()
+        .describe("Defaults to this thread's project. Required from the system chat"),
       prompt: promptInput.optional().describe("Omit to create an idle thread"),
       taskId: z
         .string()
@@ -94,6 +99,10 @@ async function spawnWorker(
   if (parent.initiative && !taskId) {
     return failure("Create or pick a milestone from your tasks and pass its taskId.");
   }
+  const target = projectId ?? parent.projectId;
+  if (!target) {
+    return failure("Pass a projectId from list_projects.");
+  }
   const type: AgentType = agentType ?? parent.agentType;
   const child = await threads.create(
     {
@@ -102,7 +111,7 @@ async function spawnWorker(
       customCommand: type === "custom" ? parent.command : undefined,
       mode: mode ?? "worktree",
       planMode: false,
-      projectId: projectId ?? parent.projectId,
+      projectId: target,
       prompt: "",
       title: title?.trim() || titleFromPrompt(prompt),
     },
@@ -124,7 +133,7 @@ async function spawnWorker(
 
 async function spawnScout(
   threads: ThreadService,
-  coordinator: Thread,
+  coordinator: ProjectThread,
   { prompt, title }: Extract<SpawnAgentInput, { kind: "scout" }>,
 ) {
   const scout = await threads.create(
@@ -155,6 +164,27 @@ async function spawnScout(
   return text(briefThread(scout, coordinator.id));
 }
 
+/** The system chat's view of where work can go. */
+function registerProjectList(server: McpServer): void {
+  server.registerTool(
+    "list_projects",
+    {
+      description:
+        "List the user's AgentForge projects (repositories), with ids for spawn_agent and list_threads.",
+      inputSchema: z.object({}),
+    },
+    () =>
+      text(
+        projectStmts.list.all().map((project) => ({
+          baseBranch: project.baseBranch,
+          localPath: project.localPath,
+          name: project.name,
+          projectId: project.id,
+        })),
+      ),
+  );
+}
+
 /** Plan mode is read-only; handing work to another agent would route around that. */
 const PLAN_MODE_REFUSAL =
   "This thread is in plan mode and read-only: it cannot start or steer other threads. " +
@@ -171,18 +201,45 @@ function liveOther(id: string, self: string): Thread | string {
   return thread;
 }
 
-function waitUntilIdle(ids: string[], timeoutMs: number, signal: AbortSignal): Promise<boolean> {
-  return new Promise((resolve) => {
-    const finish = (idle: boolean) => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-      resolve(idle);
-    };
-    const onAbort = () => finish(false);
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    signal.addEventListener("abort", onAbort, { once: true });
-    void Promise.all(ids.map((id) => threadSessions.whenIdle(id))).then(() => finish(true));
-  });
+async function waitUntilIdle(
+  ids: string[],
+  timeoutSeconds: number,
+  request: ServerContext["mcpReq"],
+): Promise<boolean> {
+  // MCP clients opt in per request. Without a token we cannot reset their idle timeout.
+  const { _meta: meta } = request;
+  const token = meta?.progressToken;
+  const seconds =
+    token === undefined ? Math.min(timeoutSeconds, MAX_SILENT_WAIT_SECONDS) : timeoutSeconds;
+  const stop = new AbortController();
+  const signal = AbortSignal.any([request.signal, stop.signal]);
+  const timer = setTimeout(() => stop.abort(), seconds * 1000);
+  let progressTimer: ReturnType<typeof setInterval> | undefined;
+  if (token !== undefined && seconds > PROGRESS_INTERVAL_SECONDS) {
+    let elapsed = 0;
+    progressTimer = setInterval(() => {
+      elapsed += PROGRESS_INTERVAL_SECONDS;
+      const busy = ids.filter((id) => threadSessions.isBusy(id)).length;
+      void request
+        .notify({
+          method: "notifications/progress",
+          params: {
+            progressToken: token,
+            progress: elapsed,
+            total: seconds,
+            message: `Waited ${elapsed}s. ${busy} of ${ids.length} threads still running.`,
+          },
+        })
+        .catch(() => stop.abort());
+    }, PROGRESS_INTERVAL_SECONDS * 1000);
+  }
+  try {
+    await Promise.all(ids.map((id) => threadSessions.whenIdle(id, signal)));
+    return !signal.aborted;
+  } finally {
+    clearTimeout(timer);
+    clearInterval(progressTimer);
+  }
 }
 
 /**
@@ -195,7 +252,11 @@ export function registerThreadTools(
   threads: ThreadService,
 ): void {
   const self = () => threadStmts.get(selfId)!;
-  registerInitiativeTools(server, selfId, threads);
+  if (self().projectId === null) {
+    registerProjectList(server);
+  } else {
+    registerInitiativeTools(server, selfId, threads);
+  }
 
   server.registerTool(
     "list_threads",
@@ -212,7 +273,7 @@ export function registerThreadTools(
       return text(
         threadStmts
           .list()
-          .filter((t) => allProjects || t.projectId === projectId)
+          .filter((t) => allProjects || projectId === null || t.projectId === projectId)
           .map((t) => briefThread(t, selfId)),
       );
     },
@@ -312,7 +373,8 @@ export function registerThreadTools(
     {
       description:
         "Block until every listed thread has finished its current turn (including queued " +
-        "prompts), then return each one's status and latest reply. Returns early on timeout.",
+        "prompts), then return each one's status and latest reply. Without MCP progress, " +
+        `waits are capped at ${MAX_SILENT_WAIT_SECONDS}s. If finished is false, call again for busy threads.`,
       inputSchema: z.object({
         threadIds: z.array(z.string()).min(1).max(10),
         timeoutSeconds: z.number().int().min(1).max(MAX_WAIT_SECONDS).optional(),
@@ -339,11 +401,7 @@ export function registerThreadTools(
       const release = waits.add(selfId, ids);
       let finished: boolean;
       try {
-        finished = await waitUntilIdle(
-          ids,
-          (timeoutSeconds ?? DEFAULT_WAIT_SECONDS) * 1000,
-          ctx.mcpReq.signal,
-        );
+        finished = await waitUntilIdle(ids, timeoutSeconds ?? DEFAULT_WAIT_SECONDS, ctx.mcpReq);
       } finally {
         release();
       }

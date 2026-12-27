@@ -249,7 +249,8 @@ export interface AssignmentVerification {
 /** A conversation with one agent. The unit of work in AgentForge. */
 export interface Thread {
   id: string;
-  projectId: string;
+  /** null for the system chat: it works across every project, in no checkout. */
+  projectId: string | null;
   title: string;
   agentType: AgentType;
   command: string;
@@ -272,6 +273,13 @@ export interface Thread {
   archivedAt: number | null;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Every thread but the system chat. */
+export type ProjectThread = Thread & { projectId: string };
+
+export function isProjectThread(thread: Thread): thread is ProjectThread {
+  return thread.projectId !== null;
 }
 
 export type TaskStatus = "todo" | "in_progress" | "done";
@@ -432,3 +440,6 @@ export interface IssueImport {
   body: string;
   url: string;
 }
+
+/** A thread view side panel. Chat is the main pane and is never a panel. */
+export type ThreadPanel = "diff" | "shell" | "tasks" | "initiative";

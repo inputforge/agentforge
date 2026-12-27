@@ -19,7 +19,7 @@ vi.mock("./GitWatcher.ts", () => ({
 
 test("honors worktree checkout choices for plans and coordinators and restores only usable checkouts", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agentforge-thread-worktree-"));
-  const service = new ThreadService(() => undefined);
+  const service = new ThreadService(() => undefined, "/nonexistent/system");
   const send = vi.spyOn(threadSessions, "send").mockResolvedValue("started");
   const git = (...args: string[]) =>
     execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
@@ -176,7 +176,7 @@ test("applies the chosen settings before each prompt and keeps attachments with 
   const textFile = join(dir, "notes #1.txt");
   const image = join(dir, "reference.png");
   const command = `"${process.execPath}" "${script}"`;
-  const service = new ThreadService(() => undefined);
+  const service = new ThreadService(() => undefined, "/nonexistent/system");
   let threadId: string | undefined;
   try {
     await Promise.all([
@@ -326,7 +326,7 @@ test("applies the chosen settings before each prompt and keeps attachments with 
 test("compacts before the cache cutoff and drains queued prompts when compaction fails", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agentforge-compaction-"));
   const script = join(dir, "fake-agent.cjs");
-  const service = new ThreadService(() => undefined);
+  const service = new ThreadService(() => undefined, "/nonexistent/system");
   let rejectCompaction!: (error: Error) => void;
   let finishFollowup!: () => void;
   const compaction = new Promise<never>((_resolve, reject) => {
@@ -412,7 +412,7 @@ test.skipIf(process.platform === "win32")(
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "agentforge-antigravity-"));
     const executable = join(dir, "agy");
-    const service = new ThreadService(() => undefined);
+    const service = new ThreadService(() => undefined, "/nonexistent/system");
     let threadId: string | undefined;
     try {
       await writeFile(

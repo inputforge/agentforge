@@ -110,6 +110,15 @@ Tickets do not exist: GitHub/Linear issues are only imported into threads as tas
   A local thread can move to a worktree later (`ThreadService.moveToWorktree`: choose a
   start point, optionally copy uncommitted changes, then ACP `session/fork` into the new
   cwd so the conversation carries over). `planMode` threads are Claude-only and read-only.
+- **System chat** — the one thread with `projectId: null` per server (`system.start`,
+  `threadStmts.system()`), run in `<dataDir>/system`. It works across projects: its tools
+  are `list_projects`, the thread tools and `control_agentforge` (`systemControlTools.ts`:
+  any server method except pairing, remote access, integration credentials and UI plumbing)
+  and `open_in_ui` (a `navigate` event that only the local server's window obeys),
+  and it does project work by spawning workers (`projectId` required). No docs, tasks, initiatives, worktrees or archive; delete it to
+  start over. `threads.list`/`threads-sync` never include it (`ProjectThread` is every other
+  thread); it arrives as `system-updated` and then `thread-updated`. Home's bar talks to the
+  local server's.
 - **Task** — a checklist item in a thread: `todo` / `in_progress` / `done`, `source`
   `user` | `agent` | `plan` | `issue`, `assignee` `agent` | `user`. An initiative's
   agent tasks are its milestones. Moving an agent task to `in_progress` (`tasks.move`)
@@ -234,9 +243,12 @@ origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. 
   there must be **no filesystem or DB side effect at import time** (a packaged app's cwd is
   `/`, so an import-time `mkdirSync` would EACCES before any code could intervene). One
   app-scoped DB at `<userData>/agentforge.db` holds every project. Tables: `projects`,
-  `threads` (`project_id`; `chat_state` holds the serialised conversation), `tasks`
+  `threads` (`project_id`, null for the system chat; `chat_state` holds the serialised conversation), `tasks`
   (`thread_id`), `diff_comments` (`thread_id`), `integration_configs` (`scope`: `''` global
   or a project id), `paired_devices`, `pairing_tokens`, `_migrations`. Project data cascades from `projects`.
+  - Migrations run with **foreign keys off** (checked with `foreign_key_check`, then turned
+    on), as SQLite's table-rebuild procedure requires: dropping a parent table with them on
+    cascades into its children. node:sqlite enables them by default.
   - `node:sqlite` has **no** `db.query()` and **no** `db.transaction()` helpers.
     A module-level statement cache provides `q()` (a naive prepare-per-call is measurably
     slower), and `migrator.ts` hand-rolls BEGIN/COMMIT/ROLLBACK. Named params bind
@@ -274,7 +286,8 @@ origin, which CORS-blocks the ES module entry and the `?worker&url` ESM worker. 
 - Single Zustand store (`store/store.ts`). No router, no React Query, no context.
 - Two panes: `projects/ProjectSidebar` (projects with their threads and documents, never
   tasks) and a content pane, chosen in `App.tsx` `Workspace`: `overview/Home` (all
-  projects: the work queue and the composer that starts threads, plans and initiatives;
+  projects: the work queue under a floating bar that talks to the system chat, which moves
+  into a column beside the queue once a conversation exists;
   `overview/Welcome` before the first project) or `overview/ProjectOverview` (one project:
   Home scoped to it, or `OverviewWorkspace` once it has an initiative, with the queue, its
   milestones and its coordinator chat). `lib/workItems.ts` decides which queue section a
@@ -345,7 +358,7 @@ Contract: `packages/common/src/ipc.ts`. The renderer reaches it only through the
 
 `ServerEvent` types: `thread-updated`, `threads-sync`, `tasks-updated`, `chat-updated`,
 `diff-updated`, `notification`, `projects-updated`, `branch-updated`, `branches-updated`,
-`devices-updated`, `server-updated`.
+`devices-updated`, `server-updated`, `system-updated`, `navigate`.
 
 ## Wire protocol (client ↔ server)
 

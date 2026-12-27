@@ -215,6 +215,11 @@
     @apply bg-raised border border-line rounded;
   }
 
+  /* A floating layer that content scrolls beneath: translucent, so the blur shows what is behind. */
+  .glass {
+    @apply bg-overlay/70 border border-line rounded-lg shadow-overlay backdrop-blur-xl backdrop-saturate-150;
+  }
+
   .btn-primary {
     @apply btn border-transparent bg-accent text-on-accent not-disabled:hover:bg-accent-hover;
   }

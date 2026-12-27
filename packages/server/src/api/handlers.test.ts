@@ -29,7 +29,7 @@ test("a project can override a Linear team default with all teams and restore in
     });
     const handlers = createHandlers({
       projects: new ProjectService(broadcast),
-      threads: new ThreadService(broadcast),
+      threads: new ThreadService(broadcast, "/nonexistent/system"),
       // Nothing here reaches the server's own methods.
       server: {} as ServerControl,
     });
