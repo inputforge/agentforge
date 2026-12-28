@@ -57,7 +57,11 @@ export function registerIpc(target: IpcTarget): void {
       if (!isString(serverId) || !isString(method) || !Array.isArray(args)) {
         return Promise.resolve({ error: "malformed call", ok: false });
       }
-      if (!SERVER_METHOD_NAMES.includes(method as ServerMethod)) {
+      if (
+        method === "projects.prepare" ||
+        method.startsWith("fleet.") ||
+        !SERVER_METHOD_NAMES.includes(method as ServerMethod)
+      ) {
         log.warn(`rejected unknown server method: ${method}`);
         return Promise.resolve({ error: `unknown method: ${method}`, ok: false });
       }

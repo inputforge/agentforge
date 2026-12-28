@@ -1,6 +1,6 @@
 import type { ITheme } from "@xterm/xterm";
 
-export type ThemeId = "forge" | "indigo" | "mono";
+export type ThemeId = "classic" | "forge" | "indigo" | "mono";
 export type Scheme = "light" | "dark";
 /** What the user picked; `system` follows the OS. */
 export type Appearance = Scheme | "system";
@@ -49,6 +49,47 @@ const LIGHT_STATUS = {
 } as const;
 
 export const THEMES: Record<ThemeId, ThemeDefinition> = {
+  classic: {
+    label: "Classic",
+    dark: {
+      ...DARK_STATUS,
+      accent: "#57b2ff",
+      accentHover: "#8acbff",
+      canvas: "#030303",
+      sidebar: "#090909",
+      raised: "#101010",
+      overlay: "#161616",
+      line: "#222222",
+      lineStrong: "#363636",
+      fgStrong: "#f2f2f2",
+      fg: "#d9d9db",
+      fgMuted: "#aaaab0",
+      fgFaint: "#85858b",
+      onAccent: "#071627",
+      running: "#ce9bff",
+      success: "#41d6a1",
+      shadow: DARK_SHADOW,
+    },
+    light: {
+      ...LIGHT_STATUS,
+      accent: "#0066bd",
+      accentHover: "#035297",
+      canvas: "#ffffff",
+      sidebar: "#f8f8f8",
+      raised: "#fbfbfb",
+      overlay: "#ffffff",
+      line: "#e8e8e9",
+      lineStrong: "#d1d1d4",
+      fgStrong: "#141415",
+      fg: "#29292b",
+      fgMuted: "#606064",
+      fgFaint: "#797980",
+      onAccent: "#ffffff",
+      running: "#8638bc",
+      success: "#087656",
+      shadow: "0 8px 24px rgb(0 0 0 / 0.08)",
+    },
+  },
   forge: {
     dark: {
       ...DARK_STATUS,

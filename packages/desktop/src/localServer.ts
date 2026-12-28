@@ -23,6 +23,7 @@ const MAX_RESTART_DELAY_MS = 30_000;
 const STDERR_TAIL_LINES = 20;
 
 export interface LocalServerEvents {
+  fleet(serverId: string | null, input: unknown): Promise<unknown>;
   /** The server is accepting connections (after the first start, or a restart). */
   onReady(socketPath: string): void;
   /** The server died on its own; a restart is scheduled. */
@@ -54,6 +55,20 @@ export class LocalServer {
     );
     this.child = child;
 
+    child.on(
+      "message",
+      (msg: { type?: string; id: string; serverId: string | null; input: unknown }) => {
+        if (msg?.type !== "fleet") return;
+        const reply = (payload: object) => {
+          if (child.connected)
+            child.send({ type: "fleet-result", id: msg.id, ...payload }, () => {});
+        };
+        void this.events.fleet(msg.serverId, msg.input).then(
+          (value) => reply({ value }),
+          (error: Error) => reply({ error: error.message }),
+        );
+      },
+    );
     createInterface({ input: child.stdout! }).on("line", (line) => log.info(line));
     createInterface({ input: child.stderr! }).on("line", (line) => {
       log.warn(line);

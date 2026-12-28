@@ -8,7 +8,7 @@ export interface AppearancePreference {
   appearance: Appearance;
 }
 
-const DEFAULT_PREFERENCE: AppearancePreference = { appearance: "system", theme: "forge" };
+const DEFAULT_PREFERENCE: AppearancePreference = { appearance: "system", theme: "classic" };
 
 function isAppearance(value: unknown): value is Appearance {
   return value === "system" || value === "light" || value === "dark";

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { api } from "../../lib/api";
 import { useStore } from "../../store";
+import { RelativeTime } from "../ui/RelativeTime";
 import type { InitiativeActivity, InitiativeActivityPage, ProjectThread } from "../../types";
 
 const LABELS: Record<InitiativeActivity["kind"], string> = {
@@ -34,7 +35,6 @@ function ActivityRow({ entry, projectId }: { entry: InitiativeActivity; projectI
   const viewDoc = useCallback(() => {
     if (docId) openDoc(projectId, docId);
   }, [docId, openDoc, projectId]);
-  const time = new Date(entry.createdAt);
   return (
     <li className="border-b border-line px-4 py-2 last:border-b-0">
       <div className="flex flex-wrap items-baseline gap-x-2 text-xs text-fg-muted">
@@ -46,9 +46,9 @@ function ActivityRow({ entry, projectId }: { entry: InitiativeActivity; projectI
             {entry.recipient.acknowledgedAt ? "Acknowledged" : "Needs action"}
           </span>
         )}
-        <time className="ml-auto text-fg-faint" dateTime={time.toISOString()}>
-          {time.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
-        </time>
+        <span className="ml-auto text-fg-faint">
+          <RelativeTime at={entry.createdAt} />
+        </span>
       </div>
       <p className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap wrap-break-word text-sm text-fg">
         {entry.body}

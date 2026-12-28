@@ -2,58 +2,41 @@ import { clsx } from "clsx";
 import {
   AlertTriangle,
   ArrowUpRight,
+  ArrowDown,
   ChevronRight,
   Clock,
   MessagesSquare,
   Paperclip,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
+import { useConversationScroll } from "../../hooks/useConversationScroll";
+import { buildTimeline, mergeTurns } from "../../lib/chatTimeline";
+import type { AgentActivity, LocalTurn, Work } from "../../lib/chatTimeline";
+import { CopyButton } from "../ui/CopyButton";
 import { api } from "../../lib/api";
 import { useStore } from "../../store";
 import { IconButton } from "../layout/IconButton";
 import { EmptyState } from "../ui/EmptyState";
-import type { AcpMessage, AcpToolCall, PromptOrigin, Thread } from "../../types";
+import type { AcpMessage, PromptOrigin, Thread } from "../../types";
 import { DecisionCard } from "./DecisionCard";
 import { PlanCard } from "./PlanCard";
 import { ThreadComposer } from "./ThreadComposer";
 import { ToolCallGroup, ToolCallItem } from "./ToolCallItem";
 import type { ComposerDraft } from "./ThreadComposer";
+import { ResultArtifact } from "./ThreadOutputs";
 import { MarkdownContent } from "../Markdown";
+import { RelativeTime } from "../ui/RelativeTime";
 
 interface ThreadChatProps {
+  /** Inspect a child through its parent, including after its session is gone. */
+  readOnlyFrom?: string;
   threadId: string;
   assignment?: Pick<Thread, "id" | "title">;
   /** False where the page answers the coordinator's decision itself (the work queue). */
   showDecision?: boolean;
-  /** The composer floats as a glass bar the conversation scrolls beneath. */
-  floating?: boolean;
-}
-
-interface LocalTurn {
-  id: string;
-  userText: string;
-  origin?: PromptOrigin;
-  /** Set once the backend has placed the prompt on the timeline. */
-  seq?: number;
-  clientId?: string;
-  attachments?: string[];
-}
-
-function mergeTurns(serverTurns: LocalTurn[], localTurns: LocalTurn[]): LocalTurn[] {
-  const serverIds = new Set(serverTurns.map((t) => t.id));
-  const confirmedClientIds = new Set(serverTurns.flatMap((t) => (t.clientId ? [t.clientId] : [])));
-  return [
-    ...serverTurns.map((st) => {
-      const lt = localTurns.find(
-        (t) => t.id === st.id || (st.clientId && t.clientId === st.clientId),
-      );
-      return lt ? { ...lt, ...st } : st;
-    }),
-    ...localTurns.filter(
-      (t) => !serverIds.has(t.id) && !(t.clientId && confirmedClientIds.has(t.clientId)),
-    ),
-  ];
+  /** Keeps the conversation clear of the metadata panel floating at its right edge. */
+  reserveAside?: boolean;
 }
 
 function Attachments({ names }: { names?: string[] }) {
@@ -64,6 +47,46 @@ function Attachments({ names }: { names?: string[] }) {
     <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-fg-muted">
       <Paperclip size={16} />
       <span className="break-all">{names.join(", ")}</span>
+    </div>
+  );
+}
+
+function TurnError({
+  threadId,
+  message,
+  prompt,
+}: {
+  threadId: string;
+  message: string;
+  prompt?: LocalTurn;
+}) {
+  const hasDraft = useStore((s) => !!s.messageDrafts[threadId]);
+  const setDraft = useStore((s) => s.setMessageDraft);
+  const edit = useCallback(() => {
+    if (prompt?.userText && !hasDraft)
+      setDraft(threadId, { text: prompt.userText, attachments: [] });
+  }, [hasDraft, prompt, setDraft, threadId]);
+  return (
+    <div
+      role="alert"
+      className="flex items-start gap-2 rounded border border-danger/30 bg-danger-soft px-3 py-3"
+    >
+      <AlertTriangle size={16} className="mt-1 shrink-0 text-danger" />
+      <div className="min-w-0">
+        <pre className="break-words whitespace-pre-wrap font-mono text-xs leading-5 text-danger">
+          {message}
+        </pre>
+        {prompt?.origin?.kind === "user" && prompt.userText && !hasDraft && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button type="button" className="btn-secondary" onClick={edit}>
+              Edit message
+            </button>
+            {!!prompt.attachments?.length && (
+              <span className="text-xs text-fg-muted">Reattach any files before sending.</span>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -101,27 +124,44 @@ function AttributedPrompt({
     ? "Queued"
     : origin.kind === "agent" && origin.action === "delegation"
       ? "Started by"
-      : "From";
+      : origin.kind === "agent" && origin.action === "result"
+        ? `Subagent ${origin.outcome}`
+        : "From";
   return (
-    <div className="animate-fade-in overflow-hidden rounded border border-line bg-raised">
+    <div className={clsx("min-w-0 animate-fade-in overflow-hidden rounded", open && "bg-raised")}>
       <div className="flex h-7 items-center gap-2 pr-2 text-sm">
         <button
           type="button"
           onClick={toggle}
           aria-expanded={open}
           title={open ? "Collapse the message" : "Expand the message"}
-          className="group flex h-full min-w-0 flex-1 items-center gap-2 pl-2 text-left hover:bg-hover"
+          className="group flex h-full min-w-0 flex-1 items-center gap-2 rounded px-1 text-left hover:bg-hover"
         >
           {queued ? (
             <Clock size={16} className="shrink-0 text-fg-faint" />
           ) : (
             <MessagesSquare size={16} className="shrink-0 text-fg-faint" />
           )}
-          <span className="shrink-0 text-xs text-fg-faint">{label}</span>
-          <span className="shrink-0 truncate text-fg max-w-1/3">
+          <span
+            className={clsx(
+              "min-w-0 truncate text-xs",
+              origin.kind === "agent" && origin.action === "result" && origin.outcome === "failed"
+                ? "text-danger"
+                : "text-fg-muted",
+            )}
+          >
+            {label}
+          </span>
+          <span className="min-w-0 max-w-1/3 truncate text-fg">
             {sender?.title ?? "AgentForge"}
           </span>
           {!open && <span className="min-w-0 flex-1 truncate text-fg-faint">{preview(text)}</span>}
+          {origin.kind === "agent" && origin.action === "result" && origin.artifacts.length > 0 && (
+            <span className="flex shrink-0 items-center gap-1 text-xs text-fg-muted">
+              <Paperclip size={12} />
+              {origin.artifacts.length}
+            </span>
+          )}
           <ChevronRight
             size={16}
             className={`ml-auto shrink-0 text-fg-faint group-hover:text-fg ${open ? "rotate-90" : ""}`}
@@ -132,6 +172,13 @@ function AttributedPrompt({
       {open && (
         <div className="border-t border-line px-3 py-2">
           <MarkdownContent text={text} />
+          {origin.kind === "agent" && origin.action === "result" && origin.artifacts.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              {origin.artifacts.map((artifact) => (
+                <ResultArtifact key={artifact.id} artifact={artifact} />
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -164,7 +211,7 @@ function PromptMessage({
   }
   return (
     <div className="flex justify-end animate-fade-in">
-      <div className="max-w-4/5 rounded border border-line bg-raised px-4 py-3">
+      <div className="max-w-4/5 rounded bg-fg/10 px-4 py-3">
         {text && <p className="text-base wrap-break-word whitespace-pre-wrap text-fg">{text}</p>}
         <Attachments names={attachments} />
       </div>
@@ -174,8 +221,16 @@ function PromptMessage({
 
 function AgentMessageBlock({ message, isFinal }: { message: AcpMessage; isFinal: boolean }) {
   return (
-    <div className={`animate-fade-in ${isFinal ? "" : "border-l border-line pl-3 opacity-70"}`}>
-      <MarkdownContent text={message.text} />
+    <div className="min-w-0 animate-fade-in">
+      <div className="wrap-anywhere [&>:first-child]:mt-0 [&>:last-child]:mb-0">
+        <MarkdownContent text={message.text} />
+      </div>
+      {isFinal && (
+        <div className="mt-2 -ml-1 flex items-center gap-2 text-xs text-fg-faint">
+          <CopyButton label="Copy reply" text={message.text} />
+          {message.completedAt !== undefined && <RelativeTime at={message.completedAt} />}
+        </div>
+      )}
     </div>
   );
 }
@@ -193,54 +248,53 @@ function ThinkingIndicator({ hasMessages }: { hasMessages: boolean }) {
   );
 }
 
-type TimelineItem =
-  | { kind: "user"; seq: number; turn: LocalTurn }
-  | { kind: "message"; seq: number; message: AcpMessage }
-  /** A run of tool calls between messages; each group is consecutive calls to one tool. */
-  | { kind: "toolCalls"; seq: number; groups: AcpToolCall[][] };
+function formatDuration(ms: number) {
+  const seconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  return minutes > 0 ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+}
 
-/**
- * Prompts, replies and tool calls in the order they happened. Tool calls between two
- * messages form one block, and consecutive calls to the same tool fold into one line, so
- * seventeen `create_task` calls read as "Create task ×17".
- */
-function buildTimeline(
-  messages: AcpMessage[],
-  toolCalls: AcpToolCall[],
-  turns: LocalTurn[],
-): TimelineItem[] {
-  const items: TimelineItem[] = [
-    ...turns.flatMap((turn) =>
-      turn.seq === undefined ? [] : [{ kind: "user" as const, seq: turn.seq, turn }],
-    ),
-    ...messages.map((message, i) => ({
-      kind: "message" as const,
-      message,
-      seq: message.seq ?? i * 2,
-    })),
-    ...toolCalls.map((call, i) => ({
-      groups: [[call]],
-      kind: "toolCalls" as const,
-      seq: call.seq ?? messages.length * 2 + i * 2 + 1,
-    })),
-  ].toSorted((a, b) => a.seq - b.seq);
+function Activity({ item, final }: { item: AgentActivity; final?: boolean }) {
+  if (item.kind === "message")
+    return <AgentMessageBlock message={item.message} isFinal={!!final} />;
+  return (
+    <div className="flex min-w-0 flex-col">
+      {item.groups.map((calls) =>
+        calls.length === 1 ? (
+          <ToolCallItem key={calls[0].id} call={calls[0]} />
+        ) : (
+          <ToolCallGroup key={calls[0].id} calls={calls} />
+        ),
+      )}
+    </div>
+  );
+}
 
-  const folded: TimelineItem[] = [];
-  for (const item of items) {
-    const previous = folded[folded.length - 1];
-    if (item.kind === "toolCalls" && previous?.kind === "toolCalls") {
-      const [call] = item.groups[0];
-      const last = previous.groups[previous.groups.length - 1];
-      if (last[0].title === call.title) {
-        last.push(call);
-      } else {
-        previous.groups.push([call]);
-      }
-    } else {
-      folded.push(item);
-    }
-  }
-  return folded;
+function CompletedWork({ work }: { work: Work }) {
+  const [open, setOpen] = useState(false);
+  const toggle = useCallback(() => setOpen((value) => !value), []);
+  return (
+    <div className="min-w-0 border-b border-line pb-2">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={toggle}
+        className="flex h-7 items-center gap-1 rounded text-fg-muted hover:text-fg"
+      >
+        {work.durationMs >= 1000
+          ? `Worked for ${formatDuration(work.durationMs)}`
+          : `${work.count} tool calls`}
+        <ChevronRight size={12} className={clsx(open && "rotate-90")} />
+      </button>
+      {open && (
+        <div className="mt-2 flex flex-col gap-3">
+          {work.items.map((item) => (
+            <Activity key={item.seq} item={item} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ── Main Component ────────────────────────────────────────────────────────────
@@ -249,7 +303,8 @@ export function ThreadChat({
   threadId,
   assignment,
   showDecision = true,
-  floating,
+  reserveAside,
+  readOnlyFrom,
 }: ThreadChatProps) {
   const acpState = useStore((s) => s.chats[threadId] ?? null);
   const initiative = useStore(
@@ -268,7 +323,10 @@ export function ThreadChat({
   // Optimistic turns, shown until the server's userMessages confirm them.
   const [localTurns, setTurns] = useState<LocalTurn[]>([]);
 
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const { viewport, footer, onScroll, away, jump } = useConversationScroll(
+    acpState,
+    localTurns.length,
+  );
 
   const allMessages = useMemo<AcpMessage[]>(() => acpState?.messages ?? [], [acpState?.messages]);
   const toolCalls = useMemo(() => acpState?.toolCalls ?? [], [acpState?.toolCalls]);
@@ -282,7 +340,7 @@ export function ThreadChat({
   useEffect(() => {
     let cancelled = false;
     api.threads
-      .getChat(threadId)
+      .getChat(threadId, readOnlyFrom)
       .then((state) => {
         if (cancelled) {
           return;
@@ -293,7 +351,7 @@ export function ThreadChat({
     return () => {
       cancelled = true;
     };
-  }, [threadId, setChat, addNotification]);
+  }, [threadId, readOnlyFrom, setChat, addNotification]);
 
   const hasCurrentTurnMessages = useMemo(() => {
     if (!isRunning || turns.length === 0) {
@@ -302,14 +360,6 @@ export function ThreadChat({
     const lastSeq = turns[turns.length - 1]?.seq;
     return lastSeq !== undefined && allMessages.some((m) => (m.seq ?? 0) > lastSeq);
   }, [isRunning, turns, allMessages]);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) {
-      return;
-    }
-    el.scrollTop = el.scrollHeight;
-  }, [allMessages, isRunning, toolCalls.length]);
 
   const handleSend = useCallback(
     async ({ text, attachments, config }: ComposerDraft) => {
@@ -321,6 +371,7 @@ export function ThreadChat({
             .filter(Boolean)
             .join("\n\n")
         : text;
+      jump();
       const clientId = crypto.randomUUID();
       if (!isRunning) {
         setTurns((prev) => [
@@ -344,15 +395,12 @@ export function ThreadChat({
         throw error;
       }
     },
-    [threadId, assignment, isRunning],
+    [threadId, assignment, isRunning, jump],
   );
 
   const handleStop = useCallback(() => api.threads.interrupt(threadId), [threadId]);
   const loadConfig = useCallback(() => api.threads.config(threadId), [threadId]);
   const pickAttachments = useCallback(() => api.attachments.pickForThread(threadId), [threadId]);
-
-  const lastMessageId =
-    allMessages.length > 0 ? allMessages[allMessages.length - 1]?.id : undefined;
 
   const timeline = useMemo(
     () => buildTimeline(allMessages, toolCalls, turns),
@@ -364,8 +412,9 @@ export function ThreadChat({
 
   const composer = (
     <ThreadComposer
-      floating={floating}
+      floating
       label="Message"
+      draftKey={threadId}
       placeholder={
         isRunning
           ? acpState?.steerable
@@ -390,7 +439,12 @@ export function ThreadChat({
   );
 
   return (
-    <div className="flex flex-col flex-1 w-full h-full">
+    <div
+      className={clsx(
+        "chat-frame flex min-h-0 w-full min-w-0 flex-1 flex-col h-full",
+        reserveAside && "chat-with-metadata",
+      )}
+    >
       {showDecision && initiative?.decision && (
         <DecisionCard
           key={initiative.decision.id}
@@ -398,102 +452,114 @@ export function ThreadChat({
           threadId={threadId}
         />
       )}
-      {/* Scrollable area */}
-      <div
-        ref={scrollRef}
-        className={clsx("flex-1 min-h-0 overflow-y-auto bg-canvas", floating && "flex flex-col")}
-      >
-        <div className="mx-auto flex w-full max-w-180 flex-col gap-4 px-4 pt-6 pb-4">
-          {timeline.length > 0 || pendingTurns.length > 0 ? (
-            <div className="flex flex-col gap-4">
-              {timeline.map((item) => {
-                switch (item.kind) {
-                  case "user": {
-                    return (
-                      <PromptMessage
-                        key={`user-${item.turn.id}`}
-                        text={item.turn.userText}
-                        attachments={item.turn.attachments}
-                        origin={item.turn.origin}
-                      />
-                    );
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={viewport}
+          onScroll={onScroll}
+          aria-label="Conversation"
+          role="region"
+          className="flex h-full min-h-0 flex-col overflow-y-auto bg-canvas"
+        >
+          <div className="chat-measure flex shrink-0 flex-col gap-4 pt-4 pb-6">
+            {timeline.length > 0 || pendingTurns.length > 0 ? (
+              <div className="flex min-w-0 flex-col gap-5">
+                {timeline.map((item, index) => {
+                  switch (item.kind) {
+                    case "user": {
+                      return (
+                        <PromptMessage
+                          key={`user-${item.turn.id}`}
+                          text={item.turn.userText}
+                          attachments={item.turn.attachments}
+                          origin={item.turn.origin}
+                        />
+                      );
+                    }
+                    case "work":
+                      return <CompletedWork key={`work-${item.seq}`} work={item} />;
+                    case "message":
+                    case "toolCalls": {
+                      const next = timeline[index + 1];
+                      return (
+                        <Activity
+                          key={`${item.kind}-${item.seq}`}
+                          item={item}
+                          final={next?.kind === "user" || (!next && !isRunning)}
+                        />
+                      );
+                    }
                   }
-                  case "message": {
-                    return (
-                      <AgentMessageBlock
-                        key={`message-${item.message.id}`}
-                        message={item.message}
-                        isFinal={item.message.id === lastMessageId && !isRunning}
-                      />
-                    );
+                })}
+                {pendingTurns.map((turn) => (
+                  <PromptMessage
+                    key={turn.id}
+                    text={turn.userText}
+                    attachments={turn.attachments}
+                    origin={turn.origin}
+                  />
+                ))}
+              </div>
+            ) : (
+              acpState && (
+                <EmptyState
+                  title={isRunning ? "Agent is starting…" : "No messages"}
+                  hint={
+                    isRunning || readOnlyFrom ? undefined : "Send the agent its first task below."
                   }
-                  case "toolCalls": {
-                    return (
-                      <div key={`tools-${item.groups[0][0].id}`} className="flex flex-col">
-                        {item.groups.map((calls) =>
-                          calls.length === 1 ? (
-                            <ToolCallItem key={calls[0].id} call={calls[0]} />
-                          ) : (
-                            <ToolCallGroup key={calls[0].id} calls={calls} />
-                          ),
-                        )}
-                      </div>
-                    );
-                  }
-                }
-              })}
-              {pendingTurns.map((turn) => (
-                <PromptMessage
-                  key={turn.id}
-                  text={turn.userText}
-                  attachments={turn.attachments}
-                  origin={turn.origin}
                 />
-              ))}
-            </div>
-          ) : (
-            <EmptyState
-              title={isRunning ? "Agent is starting…" : "No messages"}
-              hint={isRunning ? undefined : "Send the agent its first task below."}
-            />
-          )}
+              )
+            )}
 
-          {acpState?.plan && <PlanCard threadId={threadId} plan={acpState.plan} />}
+            {!readOnlyFrom && acpState?.plan && (
+              <PlanCard threadId={threadId} plan={acpState.plan} />
+            )}
 
-          {/* Thinking indicator */}
-          {isRunning && <ThinkingIndicator hasMessages={hasCurrentTurnMessages} />}
+            {/* Thinking indicator */}
+            {isRunning && <ThinkingIndicator hasMessages={hasCurrentTurnMessages} />}
 
-          {(acpState?.queued.length ?? 0) > 0 && (
-            <div className="flex flex-col gap-2">
-              {acpState!.queued.map(({ text, origin }, i) => (
-                <QueuedPrompt key={`${i}:${text}`} text={text} origin={origin} />
-              ))}
-            </div>
-          )}
+            {(acpState?.queued.length ?? 0) > 0 && (
+              <div className="flex flex-col gap-2">
+                {acpState!.queued.map(({ text, origin }, i) => (
+                  <QueuedPrompt key={`${i}:${text}`} text={text} origin={origin} />
+                ))}
+              </div>
+            )}
 
-          {/* Error */}
-          {acpState?.lastError && (
-            <div className="flex items-start gap-2 rounded border border-danger/30 bg-danger-soft px-3 py-3">
-              <AlertTriangle size={16} className="text-danger flex-shrink-0 mt-1" />
-              <pre className="font-mono text-xs text-danger whitespace-pre-wrap leading-5">
-                {acpState.lastError}
-              </pre>
-            </div>
-          )}
-        </div>
-        {/* Sticky rather than absolute: the conversation scrolls beneath it, and its end still clears it. */}
-        {floating && (
-          <div className="sticky bottom-0 mt-auto px-4 pb-4">
-            <div className="glass mx-auto max-w-180 transition-colors focus-within:border-accent">
-              {composer}
-            </div>
+            {/* Error */}
+            {acpState?.lastError && (
+              <TurnError
+                threadId={threadId}
+                message={acpState.lastError}
+                prompt={readOnlyFrom || assignment ? undefined : serverTurns?.at(-1)}
+              />
+            )}
           </div>
-        )}
+          {/* Sticky rather than absolute: the conversation scrolls beneath it, and its end still clears it. */}
+          <div
+            ref={footer}
+            className="chat-measure pointer-events-none sticky bottom-0 mt-auto shrink-0 pb-4"
+          >
+            {away && (
+              <div className="absolute inset-x-0 bottom-full flex justify-center pb-3">
+                <button
+                  type="button"
+                  aria-label="Jump to latest message"
+                  title="Jump to latest message"
+                  className="pointer-events-auto flex size-8 items-center justify-center rounded border border-line-strong bg-overlay text-fg-muted shadow-overlay hover:text-fg"
+                  onClick={jump}
+                >
+                  <ArrowDown size={16} />
+                </button>
+              </div>
+            )}
+            {!readOnlyFrom && (
+              <div className="glass pointer-events-auto transition-colors focus-within:border-line-strong">
+                {composer}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
-
-      {!floating && (
-        <div className="mx-auto w-full max-w-180 shrink-0 bg-canvas px-4 pb-4">{composer}</div>
-      )}
     </div>
   );
 }

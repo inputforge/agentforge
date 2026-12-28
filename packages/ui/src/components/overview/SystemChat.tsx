@@ -21,7 +21,7 @@ const AGENTS: readonly AgentRailOption[] = AGENT_TYPES.filter((type) => type !==
  * The system chat, which works across every project: the whole of an empty Home, or the column
  * beside its queue once a conversation exists.
  */
-export function SystemChat({ layout }: { layout: "page" | "side" }) {
+export function SystemChat() {
   const systemThread = useStore((s) => s.systemThread);
 
   useEffect(() => {
@@ -33,9 +33,7 @@ export function SystemChat({ layout }: { layout: "page" | "side" }) {
   }, [systemThread?.id, systemThread?.unread]);
 
   if (systemThread) {
-    return (
-      <ThreadChat key={systemThread.id} threadId={systemThread.id} floating={layout === "page"} />
-    );
+    return <ThreadChat key={systemThread.id} threadId={systemThread.id} />;
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -63,7 +61,7 @@ export function SystemChatStart() {
   const pickAttachments = useCallback(() => api.attachments.pick(LOCAL_SERVER_ID), []);
 
   return (
-    <div className="glass transition-colors focus-within:border-accent">
+    <div className="glass transition-colors focus-within:border-line-strong">
       <ThreadComposer
         floating
         label="Message the system chat"

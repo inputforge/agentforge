@@ -1,3 +1,4 @@
+import { threadArtifacts } from "./fileArtifacts.ts";
 import type { ChildProcess } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 
@@ -22,13 +23,13 @@ import type {
   Thread,
   ThreadChatState,
 } from "@agentforge/common/types";
-import { initiativeActivityStmts, threadStmts } from "../db/index.ts";
+import { delegationStmts, initiativeActivityStmts, threadStmts } from "../db/index.ts";
 import { broadcastNotification } from "../api/broadcast.ts";
 import { errorMeta, logger } from "../lib/logger.ts";
 import { AcpConnection } from "./acpConnection.ts";
 import { CONFIG_CATEGORIES, readAgentConfig } from "./agentConfig.ts";
 import {
-  killProcessTree,
+  terminateAgentProcess,
   pickNarrowestAllow,
   pickReject,
   spawnAgentProcess,
@@ -43,7 +44,7 @@ import {
   recordInitiativeActivity,
 } from "./initiativeActivity.ts";
 import { roleInstructions } from "./initiativePrompts.ts";
-import { decisionResponsePrompt, promptForAgent } from "./threadMessages.ts";
+import { lastReply, decisionResponsePrompt, promptForAgent } from "./threadMessages.ts";
 
 const log = logger.child("threads");
 
@@ -57,7 +58,6 @@ const DEFAULT_MODE_ID = "default";
  */
 const KEEP_PLANNING_OPTION_ID = "plan";
 
-const KILL_GRACE_MS = 2000;
 const MINUTE_MS = 60_000;
 const DEFAULT_IDLE_COMPACT_MINUTES = 4;
 // The shortest standard provider cache window is five minutes. Leave time for the
@@ -174,6 +174,25 @@ function lastSeq(state: ThreadChatState): number {
   );
 }
 
+/** Keep file names in history. Attachment paths and contents stay out of the transcript. */
+function appendPrompt(
+  state: ThreadChatState,
+  seq: number,
+  { text, clientId, attachments = [], decisionResponse, origin }: PendingPrompt,
+): AcpUserMessage {
+  const message: AcpUserMessage = {
+    id: clientId ?? `user-${Date.now()}-${state.userMessages.length}`,
+    seq,
+    origin,
+    userText: text,
+    ...(attachments.length > 0 && { attachments: attachments.map(({ name }) => name) }),
+    ...(clientId && { clientId }),
+    ...(decisionResponse && { decisionResponse }),
+  };
+  state.userMessages = upsertById(state.userMessages, message);
+  return message;
+}
+
 function loadPersistedState(threadId: string): ThreadChatState | null {
   const raw = threadStmts.loadChatState(threadId);
   if (!raw) {
@@ -188,7 +207,10 @@ function loadPersistedState(threadId: string): ThreadChatState | null {
 
 function broadcastThread(threadId: string): void {
   const thread = threadStmts.get(threadId);
-  if (thread) {
+  if (thread?.parentThreadId) {
+    broadcastNotification({ type: "delegations-updated", parentId: thread.parentThreadId });
+  }
+  if (thread && thread.lifetime !== "disposable" && thread.archivedAt === null) {
     broadcastNotification({ thread, type: "thread-updated" });
   }
 }
@@ -202,6 +224,8 @@ function broadcastThread(threadId: string): void {
 class ThreadSessionManager {
   private sessions = new Map<string, Session>();
   private starting = new Map<string, Promise<Session>>();
+  // Bridge the gap between ensure() settling and send() starting its turn.
+  private admitting = new Map<string, number>();
   /** Last known chat state of threads without a live process. */
   private idleStates = new Map<string, ThreadChatState>();
   private idleListeners = new Map<string, Set<() => void>>();
@@ -223,6 +247,15 @@ class ThreadSessionManager {
     return cloneState(this.storedState(threadId));
   }
 
+  searchChat(id: string, needle: string): string | undefined {
+    // Searching history should not populate the idle cache with every conversation.
+    const chat = this.sessions.get(id)?.state ?? this.idleStates.get(id) ?? loadPersistedState(id);
+    return (
+      chat?.messages.findLast((m) => m.text.toLowerCase().includes(needle))?.text ??
+      chat?.userMessages.findLast((m) => m.userText.toLowerCase().includes(needle))?.userText
+    );
+  }
+
   isLive(threadId: string): boolean {
     return this.sessions.has(threadId);
   }
@@ -232,7 +265,11 @@ class ThreadSessionManager {
    * one synchronously, so a queue is never pending without a turn.
    */
   isBusy(threadId: string): boolean {
-    return this.starting.has(threadId) || this.sessions.get(threadId)?.turn != null;
+    return (
+      this.admitting.has(threadId) ||
+      this.starting.has(threadId) ||
+      this.sessions.get(threadId)?.turn != null
+    );
   }
 
   /** Resolves once the thread has no turn running or queued, or the caller stops waiting. */
@@ -282,29 +319,71 @@ class ThreadSessionManager {
     clientId: string | undefined,
     options: SessionPromptOptions,
   ): Promise<"started" | "steered" | "queued"> {
-    const session = await this.ensure(thread);
-    const prompt = { ...options, clientId, text };
     if (
-      session.turn &&
-      !session.compacting &&
-      (prompt.delivery === "steer" || prompt.delivery === "steer-only") &&
-      session.supportsSteering &&
-      (await this.steer(session, prompt))
+      thread.lifetime === "disposable" &&
+      !(options.origin.kind === "agent" && options.origin.action === "delegation") &&
+      options.delivery !== "steer-only"
     ) {
-      return "steered";
+      throw new Error("Disposable subagents only accept one prompt.");
     }
-    if (session.turn) {
-      if (prompt.delivery === "steer-only") {
-        throw new Error(
-          "The receiving agent could not accept steering. Try again when it is idle.",
-        );
+    this.admitting.set(thread.id, (this.admitting.get(thread.id) ?? 0) + 1);
+    try {
+      delegationStmts.start(thread.id);
+      const prompt = { ...options, clientId, text };
+      // A new thread is returned to the client before its provider has started.
+      // Save the opening message now so a failed launch still leaves a usable transcript.
+      const recorded =
+        !this.sessions.has(thread.id) && !this.starting.has(thread.id) && !prompt.decisionResponse;
+      if (recorded) {
+        const state = this.storedState(thread.id);
+        appendPrompt(state, lastSeq(state) + 1, prompt);
+        state.status = "running";
+        state.lastError = null;
+        state.updatedAt = Date.now();
+        threadStmts.saveChatState(thread.id, JSON.stringify(state));
+        threadStmts.setStatus(thread.id, "running");
+        broadcastThread(thread.id);
+        broadcastNotification({
+          state: cloneState(state),
+          threadId: thread.id,
+          type: "chat-updated",
+        });
       }
-      session.pending.push(prompt);
-      this.push(session);
-      return "queued";
+      const session = await this.ensure(thread);
+      if (session.finalized) throw new Error("The session was stopped.");
+      if (
+        session.turn &&
+        !session.compacting &&
+        (prompt.delivery === "steer" || prompt.delivery === "steer-only") &&
+        session.supportsSteering &&
+        (await this.steer(session, prompt))
+      ) {
+        return "steered";
+      }
+      if (session.turn) {
+        if (prompt.delivery === "steer-only") {
+          throw new Error(
+            "The receiving agent could not accept steering. Try again when it is idle.",
+          );
+        }
+        session.pending.push(prompt);
+        this.push(session);
+        return "queued";
+      }
+      if (
+        session.finalized ||
+        (thread.lifetime === "disposable" && options.delivery === "steer-only")
+      ) {
+        throw new Error("This session is closed or cannot start a follow-up turn.");
+      }
+      this.startTurn(session, prompt, recorded);
+      return "started";
+    } finally {
+      const count = this.admitting.get(thread.id)! - 1;
+      if (count) this.admitting.set(thread.id, count);
+      else this.admitting.delete(thread.id);
+      this.settle(thread.id);
     }
-    this.startTurn(session, prompt);
-    return "started";
   }
 
   isDecisionQueued(threadId: string, decisionId: string): boolean {
@@ -318,9 +397,12 @@ class ThreadSessionManager {
   /** Stop the running turn and drop anything queued behind it. */
   interrupt(threadId: string): void {
     const session = this.sessions.get(threadId);
-    if (!session?.sessionId) {
+    if (!session) return;
+    if (this.starting.has(threadId) || threadStmts.get(threadId)?.lifetime === "disposable") {
+      void this.stop(threadId, "cancelled");
       return;
     }
+    if (!session.sessionId || !session.turn) return;
     clearTimeout(session.compactTimer);
     session.compactTimer = undefined;
     session.pending = [];
@@ -343,20 +425,25 @@ class ThreadSessionManager {
   }
 
   /** Kill the agent process. Resolves once it has exited, or after a grace period. */
-  stop(threadId: string): Promise<void> {
+  stop(
+    threadId: string,
+    reason: "interrupted" | "cancelled" | "discarded" = "interrupted",
+  ): Promise<void> {
     const session = this.sessions.get(threadId);
+    if (reason === "cancelled") {
+      this.completeDelegation(threadId, reason, session?.state ?? initialState(threadId));
+    } else if (reason === "discarded") {
+      // Removing a project or closing the owner of a disposable worker must
+      // never relaunch that owner to deliver a cancellation.
+      delegationStmts.finish(threadId, "cancelled", null);
+    } else if (session?.state.status === "running") {
+      // Loading provider settings on an idle child does not start its assignment.
+      delegationStmts.finish(threadId, "interrupted", null);
+      session.state.lastError = "Interrupted: the agent stopped before this turn finished.";
+    }
     if (!session) {
       return Promise.resolve();
     }
-    const exited = new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, KILL_GRACE_MS);
-      const finish = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      session.proc.once("close", finish);
-      session.proc.once("error", finish);
-    });
     session.pending = [];
     session.state.queued = [];
     if (session.state.status === "running") {
@@ -364,7 +451,7 @@ class ThreadSessionManager {
     }
     this.finalize(session);
     this.push(session);
-    killProcessTree(session.proc);
+    const exited = terminateAgentProcess(session.proc);
     if (threadStmts.get(threadId)?.status === "running") {
       threadStmts.setStatus(threadId, "idle");
       broadcastThread(threadId);
@@ -375,12 +462,17 @@ class ThreadSessionManager {
   /** Restart the agent on a (possibly new) cwd, keeping the conversation. */
   async restart(thread: Thread, options: StartOptions = {}): Promise<void> {
     await this.stop(thread.id);
-    await this.ensure(thread, options);
+    // close_agent may have archived the thread while its old process was exiting.
+    const current = threadStmts.get(thread.id);
+    if (!current || current.archivedAt !== null) {
+      throw new Error("The thread was closed before the agent could restart.");
+    }
+    await this.ensure(current, options);
   }
 
   /** Forget a thread entirely: kill its agent and drop cached state. */
   async discard(threadId: string): Promise<void> {
-    await this.stop(threadId);
+    await this.stop(threadId, "discarded");
     this.idleStates.delete(threadId);
   }
 
@@ -503,9 +595,11 @@ class ThreadSessionManager {
     try {
       await this.openSession(session, thread, options);
     } catch (error) {
+      // Explicit cancellation or an earlier process exit already recorded a result.
+      if (session.finalized) throw error;
       log.error("agent session failed to start", { threadId: thread.id, ...errorMeta(error) });
       this.finalize(session);
-      killProcessTree(proc);
+      void terminateAgentProcess(proc);
       this.fail(thread.id, session.state, error as Error);
       throw error;
     }
@@ -518,6 +612,7 @@ class ThreadSessionManager {
       clientCapabilities: {},
       protocolVersion: PROTOCOL_VERSION,
     });
+    if (session.finalized) throw new Error("The session was stopped.");
 
     session.supportsImages = init.agentCapabilities?.promptCapabilities?.image === true;
     // oxlint-disable-next-line no-underscore-dangle -- ACP's extension field is named `_meta`.
@@ -532,6 +627,7 @@ class ThreadSessionManager {
       session.toolServer = { close: () => tools.close(), registration };
       mcpServers.push({ ...registration.declaration, type: "acp" });
     }
+    session.state.agentforgeTools = !!session.toolServer;
     if (thread.initiative && !session.toolServer) {
       throw new Error(
         "This agent does not support the AgentForge tools required for coordination. Choose an agent with MCP over ACP support.",
@@ -591,10 +687,21 @@ class ThreadSessionManager {
           session.replaying = false;
         }
       }
+      if (options.forkFrom) {
+        broadcastNotification({
+          notification: {
+            message: `"${thread.title}" moved, but its agent could not bring its memory along. It sees only what you send from now on.`,
+            threadId: thread.id,
+            type: "error",
+          },
+          type: "notification",
+        });
+      }
       return connection.newSession({ _meta: meta, cwd, mcpServers });
     };
 
     const { sessionId, configOptions } = await tryOpen();
+    if (session.finalized) throw new Error("The session was stopped.");
     this.updateConfig(session, configOptions);
     session.sessionId = sessionId;
     session.state.sessionId = sessionId;
@@ -603,6 +710,7 @@ class ThreadSessionManager {
     if (session.planMode) {
       // Before any prompt: one turn outside plan mode could already have edited the repo.
       await connection.setSessionMode({ modeId: PLAN_MODE_ID, sessionId });
+      if (session.finalized) throw new Error("The session was stopped.");
     }
     log.info("agent session ready", { mcp: mcpServers.length > 0, sessionId, threadId: thread.id });
     this.push(session);
@@ -644,6 +752,39 @@ class ThreadSessionManager {
     }
   }
 
+  private completeDelegation(
+    id: string,
+    status: "completed" | "failed" | "cancelled",
+    state: ThreadChatState,
+  ): boolean {
+    const result =
+      status === "failed"
+        ? (state.lastError ?? "Agent failed")
+        : status === "completed"
+          ? lastReply(state)
+          : null;
+    const record = delegationStmts.finish(id, status, result);
+    if (!record) return false;
+    const child = threadStmts.get(id);
+    broadcastNotification({ type: "delegations-updated", parentId: record.parentId });
+    const parent = threadStmts.get(record.parentId);
+    if (!parent || parent.archivedAt !== null) return false;
+    const origin: PromptOrigin = {
+      kind: "agent",
+      action: "result",
+      sender: { id, title: child?.title ?? record.kind },
+      outcome: status,
+      artifacts: threadArtifacts(id),
+    };
+    const body =
+      result ||
+      (status === "cancelled" ? "The subagent was stopped." : "The subagent returned no text.");
+    void this.send(parent, body, undefined, { origin, delivery: "queue" }).catch((error: Error) =>
+      log.warn("Delegation notification failed", { threadId: id, ...errorMeta(error) }),
+    );
+    return true;
+  }
+
   private fail(threadId: string, state: ThreadChatState, error: Error): void {
     state.status = "failed";
     state.lastError = error.message;
@@ -651,6 +792,7 @@ class ThreadSessionManager {
     threadStmts.saveChatState(threadId, JSON.stringify(state));
     broadcastNotification({ state: cloneState(state), threadId, type: "chat-updated" });
     threadStmts.setStatus(threadId, "error");
+    this.completeDelegation(threadId, "failed", state);
     broadcastThread(threadId);
     const thread = threadStmts.get(threadId);
     if (thread && thread.archivedAt === null) {
@@ -707,22 +849,10 @@ class ThreadSessionManager {
   }
 
   /** Puts a prompt on the timeline where it is sent; agent output after it is a new message. */
-  private recordPrompt(
-    session: Session,
-    { text, clientId, attachments = [], decisionResponse, origin }: PendingPrompt,
-  ): AcpUserMessage {
+  private recordPrompt(session: Session, prompt: PendingPrompt): AcpUserMessage {
     const { state } = session;
     session.activeMessageId = null;
-    const message: AcpUserMessage = {
-      id: clientId ?? `user-${Date.now()}-${state.userMessages.length}`,
-      seq: (session.eventSeq += 1),
-      origin,
-      userText: text,
-      ...(attachments.length > 0 && { attachments: attachments.map(({ name }) => name) }),
-      ...(clientId && { clientId }),
-      ...(decisionResponse && { decisionResponse }),
-    };
-    state.userMessages = upsertById(state.userMessages, message);
+    const message = appendPrompt(state, (session.eventSeq += 1), prompt);
     this.push(session);
     threadStmts.saveChatState(session.threadId, JSON.stringify(state));
     return message;
@@ -763,10 +893,8 @@ class ThreadSessionManager {
     return false;
   }
 
-  private startTurn(
-    session: Session,
-    { text, clientId, attachments = [], config, decisionResponse, origin }: PendingPrompt,
-  ): void {
+  private startTurn(session: Session, pending: PendingPrompt, recorded = false): void {
+    const { text, attachments = [], config, decisionResponse, origin } = pending;
     const sessionId = session.sessionId;
     if (!sessionId) {
       throw new Error("agent session is not ready");
@@ -778,7 +906,7 @@ class ThreadSessionManager {
     state.status = "running";
     state.lastError = null;
     session.turnCancelled = false;
-    this.recordPrompt(session, { attachments, clientId, decisionResponse, origin, text });
+    if (!recorded) this.recordPrompt(session, pending);
     if (decisionResponse && thread?.initiative) {
       recordInitiativeActivity(
         {
@@ -844,8 +972,18 @@ class ThreadSessionManager {
       return;
     }
     session.turn = null;
+    const { state, activeMessageId } = session;
     session.activeMessageId = null;
-    const { state } = session;
+
+    // A turn can immediately hand off to the next queued prompt. Record timing
+    // on its own reply before the next prompt starts, including automatic turns.
+    if (activeMessageId && requestedAt !== undefined && stopReason === "end_turn") {
+      const completedAt = Date.now();
+      const durationMs = Math.max(0, completedAt - requestedAt);
+      state.messages = state.messages.map((message) =>
+        message.id === activeMessageId ? { ...message, completedAt, durationMs } : message,
+      );
+    }
 
     if (!error) {
       const next = session.pending.shift();
@@ -872,9 +1010,22 @@ class ThreadSessionManager {
     if (ok && !cancelled && requestedAt !== undefined) {
       this.scheduleCompaction(session, requestedAt);
     }
+    const reportedToParent = this.completeDelegation(
+      session.threadId,
+      cancelled || session.turnCancelled ? "cancelled" : ok ? "completed" : "failed",
+      state,
+    );
     this.settle(session.threadId);
     const thread = threadStmts.get(session.threadId);
-    const needsNotification = !cancelled && (!thread?.assignment || !ok);
+    if (thread?.lifetime === "disposable") {
+      this.finalize(session);
+      this.idleStates.delete(thread.id);
+      void terminateAgentProcess(session.proc);
+      return;
+    }
+    // A successful assignment has already notified its owner. Follow-up turns
+    // addressed by the user are ordinary conversations again.
+    const needsNotification = !cancelled && ((!reportedToParent && !thread?.assignment) || !ok);
     if (needsNotification) {
       threadStmts.setUnread(session.threadId, true);
     }

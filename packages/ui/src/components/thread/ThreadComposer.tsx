@@ -4,7 +4,7 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, KeyboardEvent, ReactNode } from "react";
 
 import { IconButton } from "../layout/IconButton";
-import { useStore } from "../../store";
+import { useStore, type MessageDraft } from "../../store";
 import type {
   AgentConfigChoice,
   AgentConfigOption,
@@ -27,6 +27,7 @@ interface ThreadComposerProps {
   label: string;
   placeholder: string;
   initialText?: string;
+  draftKey?: string;
   autoFocus?: boolean;
   allowEmpty?: boolean;
   disabled?: boolean;
@@ -82,6 +83,7 @@ export function ThreadComposer({
   label,
   placeholder,
   initialText = "",
+  draftKey,
   autoFocus,
   allowEmpty,
   disabled,
@@ -103,11 +105,28 @@ export function ThreadComposer({
   floating,
 }: ThreadComposerProps) {
   const addNotification = useStore((s) => s.addNotification);
-  const [text, setText] = useState(initialText);
-  const [attachments, setAttachments] = useState<PromptAttachment[]>([]);
+  const [localDraft, setLocalDraft] = useState<MessageDraft>({
+    text: initialText,
+    attachments: [],
+  });
+  const savedDraft = useStore((s) => (draftKey ? s.messageDrafts[draftKey] : undefined));
+  const draft = savedDraft ?? localDraft;
+  const { text, attachments } = draft;
+  const updateDraft = useCallback(
+    (change: (draft: MessageDraft) => MessageDraft) => {
+      if (!draftKey) {
+        setLocalDraft(change);
+        return;
+      }
+      const store = useStore.getState();
+      store.setMessageDraft(draftKey, change(store.messageDrafts[draftKey] ?? localDraft));
+    },
+    [draftKey, localDraft],
+  );
   const [choice, setChoice] = useState<{ source: string; values: AgentConfigChoice } | null>(null);
   const [catalog, setCatalog] = useState<{
     source: string;
+    error?: string;
     options: AgentConfigOption[] | null;
   }>();
   const [loadingSource, setLoadingSource] = useState<string>();
@@ -145,8 +164,11 @@ export function ThreadComposer({
         : (sendLabel ?? "Send");
 
   const updateText = useCallback(
-    (event: ChangeEvent<HTMLTextAreaElement>) => setText(event.target.value),
-    [],
+    (event: ChangeEvent<HTMLTextAreaElement>) => {
+      const value = event.target.value;
+      updateDraft((previous) => ({ ...previous, text: value }));
+    },
+    [updateDraft],
   );
   const chooseSetting = useCallback(
     (id: string, value: string) =>
@@ -156,9 +178,15 @@ export function ThreadComposer({
       })),
     [configSource],
   );
-  const removeAttachment = useCallback((path: string) => {
-    setAttachments((files) => files.filter((file) => file.path !== path));
-  }, []);
+  const removeAttachment = useCallback(
+    (path: string) => {
+      updateDraft((previous) => ({
+        ...previous,
+        attachments: previous.attachments.filter((file) => file.path !== path),
+      }));
+    },
+    [updateDraft],
+  );
 
   const pickFiles = useCallback(async () => {
     setPickingFiles(true);
@@ -167,15 +195,18 @@ export function ThreadComposer({
         return;
       }
       const files = await pickAttachments();
-      setAttachments((previous) => [
-        ...new Map([...previous, ...files].map((file) => [file.path, file])).values(),
-      ]);
+      updateDraft((previous) => ({
+        ...previous,
+        attachments: [
+          ...new Map([...previous.attachments, ...files].map((file) => [file.path, file])).values(),
+        ],
+      }));
     } catch (error) {
       addNotification({ message: (error as Error).message, type: "error" });
     } finally {
       setPickingFiles(false);
     }
-  }, [addNotification, pickAttachments]);
+  }, [addNotification, pickAttachments, updateDraft]);
 
   const fetchConfig = useCallback(async () => {
     if (!loadConfig || loadingConfig) {
@@ -191,16 +222,15 @@ export function ThreadComposer({
       }
     } catch (error) {
       if (configRequest.current === request) {
-        // Cached as "none" so an open picker does not retry a failing agent in a loop.
-        setCatalog({ options: null, source });
-        addNotification({ message: (error as Error).message, type: "error" });
+        // A provider may be missing. Keep discovery errors local to its own picker.
+        setCatalog({ options: null, source, error: (error as Error).message });
       }
     } finally {
       if (configRequest.current === request) {
         setLoadingSource(undefined);
       }
     }
-  }, [addNotification, configSource, loadConfig, loadingConfig]);
+  }, [configSource, loadConfig, loadingConfig]);
 
   const submit = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
@@ -212,8 +242,8 @@ export function ThreadComposer({
       setAction("send");
       try {
         await onSend({ attachments, config: chosen, text: text.trim() });
-        setText("");
-        setAttachments([]);
+        // Sending can finish after the user has navigated back and started a new draft.
+        updateDraft((previous) => (previous === draft ? { text: "", attachments: [] } : previous));
       } catch (error) {
         addNotification({ message: (error as Error).message, type: "error" });
       } finally {
@@ -221,7 +251,7 @@ export function ThreadComposer({
         setAction(undefined);
       }
     },
-    [addNotification, attachments, canSend, chosen, onSend, text],
+    [addNotification, attachments, canSend, chosen, onSend, text, draft, updateDraft],
   );
 
   const stop = useCallback(async () => {
@@ -260,6 +290,7 @@ export function ThreadComposer({
     [action, canSend, onEscape, onStop, stop],
   );
 
+  const iconOnly = buttonLabel === "Send" || showStop;
   const ActionIcon = action ? LoaderCircle : showStop ? Square : ArrowUp;
   return (
     <form
@@ -268,16 +299,17 @@ export function ThreadComposer({
       onKeyDown={keyDown}
       className={clsx(
         !floating &&
-          "rounded border border-line-strong bg-raised transition-colors focus-within:border-accent",
+          "rounded border border-line bg-raised transition-colors focus-within:border-line-strong",
       )}
     >
       <fieldset disabled={!!action} className="min-w-0">
         <textarea
           aria-label={label}
           required={requireText}
+          rows={2}
           className={clsx(
-            floating ? "min-h-12" : "min-h-24",
-            "block max-h-64 w-full resize-y bg-transparent px-3 pt-3 pb-2 text-base text-fg outline-none placeholder:text-fg-faint",
+            floating ? "min-h-14" : "min-h-17",
+            "block max-h-48 w-full resize-none field-sizing-content bg-transparent px-4 pt-4 pb-2 text-base text-fg outline-none placeholder:text-fg-muted",
           )}
           placeholder={placeholder}
           value={text}
@@ -292,19 +324,22 @@ export function ThreadComposer({
             ))}
           </ul>
         )}
-        <div className="flex flex-wrap items-center gap-2 px-2 pb-2">
+        <div className="flex min-w-0 items-center gap-2 px-2 pb-2">
           <IconButton
             icon={Paperclip}
             label="Attach files"
             onClick={pickFiles}
             disabled={pickingFiles || !pickAttachments}
           />
-          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+          <div className="ml-auto flex min-w-0 items-center justify-end gap-2">
             <AgentPicker
               agentType={agentType}
               agents={agents}
               onAgentChange={onAgentChange}
               config={available}
+              configError={
+                config === undefined && catalog?.source === configSource ? catalog.error : undefined
+              }
               values={values}
               loading={loadingConfig}
               onLoad={loadConfig ? fetchConfig : undefined}
@@ -324,10 +359,19 @@ export function ThreadComposer({
                       : "Queue behind the running turn (⌘ or Ctrl + Enter). Stop with Esc."
                     : "Send (⌘ or Ctrl + Enter)"
               }
-              className={clsx("shrink-0", showStop ? "btn-danger" : "btn-primary")}
+              aria-label={buttonLabel}
+              className={clsx(
+                "shrink-0",
+                iconOnly
+                  ? "inline-flex size-8 items-center justify-center rounded bg-fg-strong text-canvas transition-colors hover:bg-fg disabled:bg-fg/10 disabled:text-fg-muted"
+                  : "btn-primary",
+              )}
             >
-              <ActionIcon size={16} className={action ? "animate-spin" : undefined} />
-              {buttonLabel}
+              <ActionIcon
+                size={16}
+                className={action ? "animate-spin" : showStop ? "fill-current" : undefined}
+              />
+              {!iconOnly && buttonLabel}
             </button>
           </div>
         </div>

@@ -1,5 +1,6 @@
-import type { ComponentProps, ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import { memo, type ComponentProps, type ReactNode } from "react";
+import { parseThreadLink } from "@agentforge/common/threadLink";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 /**
@@ -162,7 +163,11 @@ export type MarkdownVariant = "chat" | "document";
 
 const VARIANTS: Record<MarkdownVariant, Components> = { chat, document: documentComponents };
 
-export function MarkdownContent({
+// The server sends a fresh transcript for each chunk. Keep completed messages
+// rendered while the current reply streams.
+const safeUrl = (url: string) => (parseThreadLink(url) ? url : defaultUrlTransform(url));
+
+export const MarkdownContent = memo(function MarkdownContent({
   text,
   variant = "chat",
 }: {
@@ -170,8 +175,12 @@ export function MarkdownContent({
   variant?: MarkdownVariant;
 }) {
   return (
-    <ReactMarkdown remarkPlugins={mdRemarkPlugins} components={VARIANTS[variant]}>
+    <ReactMarkdown
+      remarkPlugins={mdRemarkPlugins}
+      components={VARIANTS[variant]}
+      urlTransform={safeUrl}
+    >
       {text}
     </ReactMarkdown>
   );
-}
+});

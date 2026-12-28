@@ -15,6 +15,9 @@ import { defineConfig } from "vitest/config";
  * than the backend, so filing its tests under `packages/server/` would misstate what owns
  * them; they belong beside the code.
  *
+ * UI tests here cover pure TypeScript only, like the timeline shared by regular and
+ * read-only conversations. The renderer itself runs in the Electron workflow test.
+ *
  * `packages/desktop` is included too, but its tests must mock `electron` wholesale: imported
  * outside an Electron process the module resolves to the executable's path, not the API.
  * That limits what is worth testing here to decision logic (which notification to show,
@@ -23,7 +26,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     environment: "node",
-    include: ["packages/{common,protocol,server,desktop}/src/**/*.test.ts"],
+    include: ["packages/{common,protocol,server,desktop,ui}/src/**/*.test.ts"],
     // Native N-API addons (node-pty) are loaded per-test-file. Worker threads and
     // native addons are a known hazard; a forked child process is a plain Node process,
     // which is exactly what the addon expects. This is also vitest's default — pinned

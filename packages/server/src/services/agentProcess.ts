@@ -105,19 +105,41 @@ export function spawnAgentProcess(
  * Kill `proc` and everything it spawned. Signals the negative pid (the whole group, see
  * spawnAgentProcess); falls back to the direct child on win32 or when the group is gone.
  */
-export function killProcessTree(proc: ChildProcess | null): void {
+export function killProcessTree(
+  proc: ChildProcess | null,
+  signal: NodeJS.Signals = "SIGTERM",
+): void {
   if (!proc) {
     return;
   }
   if (process.platform !== "win32" && proc.pid) {
     try {
-      process.kill(-proc.pid, "SIGTERM");
+      process.kill(-proc.pid, signal);
       return;
     } catch {
       // Fall through to killing just the direct child.
     }
   }
-  proc.kill();
+  proc.kill(signal);
+}
+
+/** Give an ACP process a chance to shut down, even when nobody is awaiting its exit. */
+export function terminateAgentProcess(proc: ChildProcess, graceMs = 2000): Promise<void> {
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      proc.off("close", finish);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      killProcessTree(proc, "SIGKILL");
+      finish();
+    }, graceMs);
+    timer.unref();
+    proc.once("close", finish);
+    killProcessTree(proc);
+  });
 }
 
 /**

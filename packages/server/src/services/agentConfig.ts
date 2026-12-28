@@ -1,12 +1,9 @@
-import { Readable, Writable } from "node:stream";
-
-import { ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk/unstable";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 
 import { AGENT_TYPES } from "@agentforge/common/types";
 import type { AgentConfigCategory, AgentConfigOption, AgentType } from "@agentforge/common/types";
-import { AcpConnection } from "./acpConnection.ts";
-import { buildCommand, killProcessTree, spawnAgentProcess } from "./agentProcess.ts";
+import { buildCommand } from "./agentProcess.ts";
+import { withOneOffAgent } from "./oneOffAgent.ts";
 
 export const CONFIG_CATEGORIES: readonly AgentConfigCategory[] = [
   "model",
@@ -101,40 +98,19 @@ async function readFreshConfig(cwd: string, agentType: AgentType, customCommand?
   if (!AGENT_TYPES.includes(agentType)) {
     throw new Error("Unknown agent type.");
   }
-  const proc = spawnAgentProcess(agentType, buildCommand(agentType, customCommand), cwd);
-  proc.stderr?.resume();
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const stopped = new Promise<never>((_, reject) => {
-    proc.once("error", reject);
-    proc.once("close", (code) =>
-      reject(new Error(`Agent exited while loading its settings (${code ?? "no exit code"}).`)),
-    );
-    timeout = setTimeout(
-      () => reject(new Error("The agent timed out while loading its settings.")),
-      DISCOVERY_TIMEOUT_MS,
-    );
-  });
-  try {
-    const connection = new AcpConnection(
-      ndJsonStream(Writable.toWeb(proc.stdin!), Readable.toWeb(proc.stdout!)),
-      {
-        requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
-        sessionUpdate: async () => {},
-      },
-    );
-    const init = await Promise.race([
-      connection.initialize({ clientCapabilities: {}, protocolVersion: PROTOCOL_VERSION }),
-      stopped,
-    ]);
-    const response = await Promise.race([
-      init.agentCapabilities?.sessionCapabilities?.options
-        ? connection.sessionOptions({ cwd })
-        : connection.newSession({ cwd, mcpServers: [] }),
-      stopped,
-    ]);
-    return readAgentConfig(response.configOptions);
-  } finally {
-    clearTimeout(timeout);
-    killProcessTree(proc);
-  }
+  return withOneOffAgent(
+    {
+      activity: "loading its settings",
+      agentType,
+      command: buildCommand(agentType, customCommand),
+      cwd,
+      timeoutMs: DISCOVERY_TIMEOUT_MS,
+    },
+    async (connection, init) => {
+      const response = init.agentCapabilities?.sessionCapabilities?.options
+        ? await connection.sessionOptions({ cwd })
+        : await connection.newSession({ cwd, mcpServers: [] });
+      return readAgentConfig(response.configOptions);
+    },
+  );
 }

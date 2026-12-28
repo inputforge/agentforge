@@ -1,7 +1,8 @@
 import { create } from "zustand";
 
+import { threadIsResting } from "@agentforge/common/attention";
 import { LOCAL_SERVER_ID, type ServerEntry } from "@agentforge/common/ipc";
-import type { PairedDevice, ServerInfo, UiTarget } from "@agentforge/common/rpc";
+import type { PairedDevice, ServerInfo, ThreadOrganizing, UiTarget } from "@agentforge/common/rpc";
 import { api, setServerResolver } from "../lib/api";
 import {
   applyTheme,
@@ -12,6 +13,9 @@ import {
 import type { Appearance, Scheme, ThemeId } from "../theme";
 import type {
   AppNotification,
+  PromptAttachment,
+  ArtifactReference,
+  FileArtifact,
   DiffResult,
   DocContent,
   ProjectDocSummary,
@@ -32,11 +36,23 @@ import {
   toggleMetadata,
   saveThreadLayout,
   showPanel,
-  togglePanel,
 } from "./threadLayout";
 import type { Dock, ThreadLayout, ThreadPanel } from "./threadLayout";
+import {
+  COMPACT_WINDOW,
+  isPinned,
+  loadSidebarLayout,
+  saveSidebarLayout,
+  setPin,
+} from "./sidebarLayout";
+import type { Sidebar, SidebarLayout, SidebarSize } from "./sidebarLayout";
 
 const SELECTED_PROJECT_KEY = "agentforge.selectedProjectId";
+
+export interface MessageDraft {
+  text: string;
+  attachments: PromptAttachment[];
+}
 
 export interface DocDraft extends DocContent {
   projectId: string;
@@ -98,6 +114,24 @@ function serverOf(byServer: Record<string, Project[]>): Record<string, string> {
   return map;
 }
 
+/** A removed project takes its active page with it. A remembered id can
+ * legitimately be absent until all servers have reported their initial lists. */
+function reconcileSelection(state: AppState, owners: Record<string, string>) {
+  const id = state.selectedProjectId;
+  const form = state.newThreadPreset?.projectId;
+  if (id && state.serverOfProject[id] && !owners[id]) {
+    saveSelectedProjectId(null);
+    return {
+      selectedProjectId: null,
+      sidebarOverlay: null,
+      activeThreadId: null,
+      activeOutput: null,
+      newThreadPreset: null,
+    };
+  }
+  return form && state.serverOfProject[form] && !owners[form] ? { newThreadPreset: null } : {};
+}
+
 function groupTasks(tasks: Task[]): Record<string, Task[]> {
   const byThread: Record<string, Task[]> = {};
   for (const task of tasks) {
@@ -127,11 +161,20 @@ interface AppState {
   /** The sidebar selection. `null` is Home. */
   selectedProjectId: string | null;
   branchesByProject: Record<string, GitBranchInfo[]>;
+  hasCommits: Record<string, boolean>;
+  /** In-memory only. Following a child or result must not discard the parent's draft. */
+  messageDrafts: Partial<Record<string, MessageDraft>>;
+  setMessageDraft: (id: string, draft: MessageDraft) => void;
   docDrafts: Partial<Record<string, DocDraft>>;
   /** Each project's documents, newest first; absent until first listed. */
   docsByProject: Record<string, ProjectDocSummary[]>;
-  /** The document filling the content pane, in the selected project. */
-  activeDocId: string | null;
+  filesByProject: Record<string, FileArtifact[]>;
+  outputErrors: Record<string, string>;
+  delegationVersions: Record<string, number>;
+  /** A saved file or document, optionally pinned to a particular result revision. */
+  activeOutput:
+    | (Pick<ArtifactReference, "id" | "kind"> & { revision?: number; returnThreadId?: string })
+    | null;
 
   /** Every server's live project threads, flattened. */
   threads: ProjectThread[];
@@ -151,6 +194,12 @@ interface AppState {
   dashboardCoordinators: Record<string, { threadId: string; assignmentId?: string }>;
   /** Which side panels the thread view shows, and in which split. Shared by all threads. */
   threadLayout: ThreadLayout;
+  sidebarLayout: SidebarLayout;
+  sidebarOverlay: Sidebar | null;
+  setSidebarSize: (size: SidebarSize) => void;
+  setSidebarPin: (side: Sidebar, pinned: boolean) => void;
+  toggleNavigation: () => void;
+  dismissSidebar: () => void;
   newThreadPreset: NewThreadPreset | null;
   isSettingsOpen: boolean;
   isArchiveOpen: boolean;
@@ -167,7 +216,7 @@ interface AppState {
   /** Loads one server's projects, threads and tasks, after it (re)connects. */
   fetchServer: (serverId: string) => Promise<void>;
   setServers: (servers: ServerEntry[]) => void;
-  setProjects: (serverId: string, projects: Project[]) => void;
+  setProjects: (serverId: string, projects: Project[], refresh?: boolean) => void;
   setServerInfo: (serverId: string, info: ServerInfo) => void;
   setDevices: (serverId: string, devices: PairedDevice[]) => void;
   selectProject: (id: string | null) => void;
@@ -182,7 +231,14 @@ interface AppState {
   removeProject: (id: string) => Promise<void>;
   fetchBranches: (projectId: string) => Promise<void>;
   setDocDraft: (id: string, draft: DocDraft | null) => void;
-  fetchDocs: (projectId: string) => Promise<void>;
+  fetchOutputs: (projectId: string) => Promise<void>;
+  upsertFile: (file: FileArtifact) => void;
+  refreshDelegations: (parentId: string) => void;
+  openOutput: (
+    output: Pick<ArtifactReference, "projectId" | "id" | "kind"> & { revision?: number },
+    returnThreadId?: string,
+  ) => void;
+  selectOutputRevision: (revision?: number) => void;
   /** Keeps the newest revision of a document another view or an agent saved. */
   upsertDoc: (doc: ProjectDocSummary) => void;
   openDoc: (projectId: string, docId: string) => void;
@@ -210,7 +266,6 @@ interface AppState {
   /** Show a project's overview with an initiative (and one of its assignments) in focus. */
   openInitiative: (projectId: string, coordinatorId: string, assignmentId?: string) => void;
   selectDashboardCoordinator: (projectId: string, threadId: string, assignmentId?: string) => void;
-  togglePanel: (panel: ThreadPanel) => void;
   showPanel: (panel: ThreadPanel) => void;
   closePanel: (panel: ThreadPanel) => void;
   movePanel: (panel: ThreadPanel, to: Dock) => void;
@@ -221,6 +276,9 @@ interface AppState {
   openSettings: () => void;
   closeSettings: () => void;
   archiveThread: (threadId: string) => Promise<void>;
+  organizeThread: (threadId: string, change: ThreadOrganizing) => Promise<void>;
+  regenerateTitle: (threadId: string) => Promise<void>;
+  moveThreadToProject: (threadId: string, projectId: string) => Promise<void>;
   unarchiveThread: (threadId: string) => Promise<void>;
   deleteThread: (threadId: string) => Promise<void>;
   openArchive: () => void;
@@ -243,10 +301,10 @@ interface AppState {
 }
 
 let notifCounter = 0;
-function mergeDocs(
-  current: ProjectDocSummary[],
-  incoming: ProjectDocSummary[],
-): ProjectDocSummary[] {
+function mergeOutputs<T extends { id: string; revision: number; updatedAt: number }>(
+  current: T[],
+  incoming: T[],
+): T[] {
   const byId = new Map(current.map((doc) => [doc.id, doc]));
   for (const doc of incoming) {
     const existing = byId.get(doc.id);
@@ -264,6 +322,10 @@ const branchFetchIds: Record<string, number> = {};
 
 const initialAppearance = loadAppearancePreference();
 
+function panelOverlay(state: AppState, dock?: Dock): Sidebar | null {
+  return dock === "right" && !isPinned(state.sidebarLayout, "right") ? "right" : null;
+}
+
 export const useStore = create<AppState>((set, get) => {
   const fail = (prefix: string) => (error: unknown) =>
     get().addNotification({ message: `${prefix}: ${(error as Error).message}`, type: "error" });
@@ -276,19 +338,60 @@ export const useStore = create<AppState>((set, get) => {
   };
 
   return {
-    activeDocId: null,
+    activeOutput: null,
+    filesByProject: {},
+    outputErrors: {},
+    delegationVersions: {},
     activeThreadId: null,
     appearance: initialAppearance.appearance,
     archivedThreads: [],
     isAddProjectOpen: false,
     initiativeActivityVersions: {},
     branchesByProject: {},
+    hasCommits: {},
     chats: {},
     dashboardCoordinators: {},
     diffs: {},
     docDrafts: {},
+    messageDrafts: {},
+    setMessageDraft: (id, draft) =>
+      set((s) => {
+        const messageDrafts = { ...s.messageDrafts };
+        if (draft.text || draft.attachments.length) messageDrafts[id] = draft;
+        else delete messageDrafts[id];
+        return { messageDrafts };
+      }),
     docsByProject: {},
     threadLayout: loadThreadLayout(),
+    sidebarLayout: loadSidebarLayout(
+      window.matchMedia(COMPACT_WINDOW).matches ? "compact" : "wide",
+    ),
+    sidebarOverlay: null,
+    setSidebarSize: (size) =>
+      set((s) =>
+        s.sidebarLayout.size === size
+          ? s
+          : {
+              sidebarLayout: { ...s.sidebarLayout, size },
+              sidebarOverlay: null,
+            },
+      ),
+    setSidebarPin: (side, pinned) =>
+      set((s) => ({
+        sidebarLayout: setPin(s.sidebarLayout, side, pinned),
+        sidebarOverlay: null,
+      })),
+    toggleNavigation: () =>
+      set((s) => {
+        if (!isPinned(s.sidebarLayout, "navigation")) {
+          return { sidebarOverlay: s.sidebarOverlay === "navigation" ? null : "navigation" };
+        }
+        return {
+          sidebarOverlay: null,
+          sidebarLayout: { ...s.sidebarLayout, navigationOpen: !s.sidebarLayout.navigationOpen },
+        };
+      }),
+    dismissSidebar: () => set({ sidebarOverlay: null }),
     isArchiveOpen: false,
     isSettingsOpen: false,
     newThreadPreset: null,
@@ -318,6 +421,8 @@ export const useStore = create<AppState>((set, get) => {
       }
       // setServers fetched the connected ones; only waiting on them is left.
       await Promise.all(pendingFetches.values());
+      const { selectedProjectId, serverOfProject, selectProject } = get();
+      if (selectedProjectId && !serverOfProject[selectedProjectId]) selectProject(null);
       set({ projectsLoaded: true, threadsLoaded: true });
     },
 
@@ -330,7 +435,7 @@ export const useStore = create<AppState>((set, get) => {
           api.threads.listArchived(serverId),
           api.tasks.list(serverId),
         ]);
-        get().setProjects(serverId, projects);
+        get().setProjects(serverId, projects, true);
         get().setThreads(serverId, threads, archived);
         if (serverId === LOCAL_SERVER_ID) {
           get().setSystemThread(await api.system.thread());
@@ -352,10 +457,12 @@ export const useStore = create<AppState>((set, get) => {
         const threadsByServer = Object.fromEntries(
           Object.entries(s.threadsByServer).filter(([id]) => kept.has(id)),
         );
+        const owners = serverOf(projectsByServer);
         return {
+          ...reconcileSelection(s, owners),
           projects: flatten(servers, projectsByServer),
           projectsByServer,
-          serverOfProject: serverOf(projectsByServer),
+          serverOfProject: owners,
           servers,
           threadsByServer,
           ...flattenThreads(servers, threadsByServer),
@@ -378,17 +485,13 @@ export const useStore = create<AppState>((set, get) => {
     setDevices: (serverId, devices) =>
       set((s) => ({ devicesByServer: { ...s.devicesByServer, [serverId]: devices } })),
 
-    setProjects: (serverId, serverProjects) => {
-      const byServer = { ...get().projectsByServer, [serverId]: serverProjects };
-      const projects = flatten(get().servers, byServer);
-      const { selectedProjectId, branchesByProject, fetchBranches } = get();
-      // A remembered or just-removed selection that no longer exists falls back to "All".
-      const stillSelected =
-        selectedProjectId !== null && projects.some((p) => p.id === selectedProjectId);
-      if (!stillSelected && selectedProjectId !== null) {
-        saveSelectedProjectId(null);
-      }
+    setProjects: (serverId, serverProjects, refresh = false) => {
+      const previous = get();
+      const byServer = { ...previous.projectsByServer, [serverId]: serverProjects };
+      const projects = flatten(previous.servers, byServer);
+      const owners = serverOf(byServer);
       set({
+        ...reconcileSelection(previous, owners),
         docDrafts: Object.fromEntries(
           Object.entries(get().docDrafts).filter(([, draft]) =>
             projects.some((project) => project.id === draft?.projectId),
@@ -397,12 +500,14 @@ export const useStore = create<AppState>((set, get) => {
         projects,
         projectsByServer: byServer,
         projectsLoaded: true,
-        selectedProjectId: stillSelected ? selectedProjectId : null,
-        serverOfProject: serverOf(byServer),
+        serverOfProject: owners,
       });
+      // Hydrate summaries independently of which sidebar sections happen to
+      // be mounted. Reconnecting can have missed changes to existing projects.
       for (const project of serverProjects) {
-        if (!branchesByProject[project.id]) {
-          void fetchBranches(project.id);
+        if (refresh || !previous.serverOfProject[project.id]) {
+          void previous.fetchBranches(project.id);
+          void previous.fetchOutputs(project.id);
         }
       }
     },
@@ -415,17 +520,43 @@ export const useStore = create<AppState>((set, get) => {
         return { docDrafts };
       }),
 
-    fetchDocs: async (projectId) => {
+    refreshDelegations: (parentId) =>
+      set((s) => ({
+        delegationVersions: {
+          ...s.delegationVersions,
+          [parentId]: (s.delegationVersions[parentId] ?? 0) + 1,
+        },
+      })),
+
+    upsertFile: (file) =>
+      set((s) => ({
+        filesByProject: {
+          ...s.filesByProject,
+          [file.projectId]: mergeOutputs(s.filesByProject[file.projectId] ?? [], [file]),
+        },
+      })),
+
+    fetchOutputs: async (projectId) => {
       try {
-        const docs = await api.docs.list(projectId);
+        const [docs, files] = await Promise.all([
+          api.docs.list(projectId),
+          api.artifacts.list(projectId),
+        ]);
         set((s) => ({
+          outputErrors: { ...s.outputErrors, [projectId]: "" },
+          filesByProject: {
+            ...s.filesByProject,
+            [projectId]: mergeOutputs(s.filesByProject[projectId] ?? [], files),
+          },
           docsByProject: {
             ...s.docsByProject,
-            [projectId]: mergeDocs(s.docsByProject[projectId] ?? [], docs),
+            [projectId]: mergeOutputs(s.docsByProject[projectId] ?? [], docs),
           },
         }));
       } catch (error) {
-        fail("Failed to load documents")(error);
+        set((s) => ({
+          outputErrors: { ...s.outputErrors, [projectId]: (error as Error).message },
+        }));
       }
     },
 
@@ -433,20 +564,30 @@ export const useStore = create<AppState>((set, get) => {
       set((s) => ({
         docsByProject: {
           ...s.docsByProject,
-          [doc.projectId]: mergeDocs(s.docsByProject[doc.projectId] ?? [], [doc]),
+          [doc.projectId]: mergeOutputs(s.docsByProject[doc.projectId] ?? [], [doc]),
         },
       })),
 
-    openDoc: (projectId, docId) => {
+    openDoc: (projectId, id) => get().openOutput({ projectId, id, kind: "document" }),
+
+    openOutput: ({ projectId, id, kind, revision }, returnThreadId) => {
       saveSelectedProjectId(projectId);
       set({
-        activeDocId: docId,
+        activeOutput: { id, kind, revision, returnThreadId },
+        sidebarOverlay: null,
         activeThreadId: null,
         isSettingsOpen: false,
         newThreadPreset: null,
         selectedProjectId: projectId,
       });
     },
+
+    selectOutputRevision: (revision) =>
+      set((s) =>
+        s.activeOutput && s.activeOutput.revision !== revision
+          ? { activeOutput: { ...s.activeOutput, revision } }
+          : s,
+      ),
 
     createDoc: async (projectId) => {
       try {
@@ -463,18 +604,19 @@ export const useStore = create<AppState>((set, get) => {
     selectProject: (id) => {
       saveSelectedProjectId(id);
       set({
-        activeDocId: null,
+        activeOutput: null,
         activeThreadId: null,
         isSettingsOpen: false,
         newThreadPreset: null,
         selectedProjectId: id,
+        sidebarOverlay: null,
       });
     },
 
     addProject: async () => {
       const { servers } = get();
       if (servers.length > 1 || servers[0]?.id !== LOCAL_SERVER_ID) {
-        set({ isAddProjectOpen: true });
+        set({ isAddProjectOpen: true, sidebarOverlay: null });
         return;
       }
       try {
@@ -497,7 +639,6 @@ export const useStore = create<AppState>((set, get) => {
         }
         set({ isAddProjectOpen: false });
         get().selectProject(project.id);
-        void get().fetchBranches(project.id);
       } catch (error) {
         fail("Add project failed")(error);
       }
@@ -538,9 +679,12 @@ export const useStore = create<AppState>((set, get) => {
     fetchBranches: async (projectId) => {
       const id = (branchFetchIds[projectId] = (branchFetchIds[projectId] ?? 0) + 1);
       try {
-        const { branches } = await api.remote.listBranches(projectId);
+        const { branches, hasCommits } = await api.remote.listBranches(projectId);
         if (id === branchFetchIds[projectId]) {
-          set((s) => ({ branchesByProject: { ...s.branchesByProject, [projectId]: branches } }));
+          set((s) => ({
+            branchesByProject: { ...s.branchesByProject, [projectId]: branches },
+            hasCommits: { ...s.hasCommits, [projectId]: hasCommits },
+          }));
         }
       } catch {
         // A stale branch list is cosmetic; the next refs change refetches it.
@@ -558,9 +702,19 @@ export const useStore = create<AppState>((set, get) => {
         const tasksByThread = Object.fromEntries(
           Object.entries(s.tasksByThread).filter(([threadId]) => live.has(threadId)),
         );
+        const retained = new Set([
+          ...live,
+          ...flat.archivedThreads.map((t) => t.id),
+          s.systemThread?.id,
+        ]);
+        const messageDrafts = Object.fromEntries(
+          Object.entries(s.messageDrafts).filter(([id]) => retained.has(id)),
+        );
         const closeThread = s.activeThreadId !== null && !live.has(s.activeThreadId);
         return {
           activeThreadId: closeThread ? null : s.activeThreadId,
+          sidebarOverlay: closeThread && s.sidebarOverlay === "right" ? null : s.sidebarOverlay,
+          messageDrafts,
           tasksByThread,
           threadsByServer,
           ...flat,
@@ -622,22 +776,26 @@ export const useStore = create<AppState>((set, get) => {
         get().openSystemChat();
         return;
       }
+      const thread = get().threads.find((t) => t.id === threadId);
+      if (!thread) return;
+      saveSelectedProjectId(thread.projectId);
       set((s) => ({
-        activeDocId: null,
+        selectedProjectId: thread.projectId,
+        activeOutput: null,
         activeThreadId: threadId,
         threadLayout: panel ? showPanel(s.threadLayout, panel) : s.threadLayout,
+        sidebarOverlay: panelOverlay(s, panel && s.threadLayout.dockOf[panel]),
         isSettingsOpen: false,
         newThreadPreset: null,
       }));
-      const thread = get().threads.find((t) => t.id === threadId);
-      if (thread?.unread) {
+      if (thread.unread) {
         void api.threads.markRead(threadId).catch(() => {
           /* the badge simply stays until the next open */
         });
       }
     },
 
-    closeThread: () => set({ activeThreadId: null }),
+    closeThread: () => set({ activeThreadId: null, sidebarOverlay: null }),
 
     selectDashboardCoordinator: (projectId, threadId, assignmentId) =>
       set((s) => ({
@@ -652,10 +810,17 @@ export const useStore = create<AppState>((set, get) => {
       get().selectProject(projectId);
     },
 
-    togglePanel: (panel) => set((s) => ({ threadLayout: togglePanel(s.threadLayout, panel) })),
-    showPanel: (panel) => set((s) => ({ threadLayout: showPanel(s.threadLayout, panel) })),
+    showPanel: (panel) =>
+      set((s) => ({
+        threadLayout: showPanel(s.threadLayout, panel),
+        sidebarOverlay: panelOverlay(s, s.threadLayout.dockOf[panel]),
+      })),
     closePanel: (panel) => set((s) => ({ threadLayout: closePanel(s.threadLayout, panel) })),
-    movePanel: (panel, to) => set((s) => ({ threadLayout: movePanel(s.threadLayout, panel, to) })),
+    movePanel: (panel, to) =>
+      set((s) => ({
+        threadLayout: movePanel(s.threadLayout, panel, to),
+        sidebarOverlay: panelOverlay(s, to),
+      })),
     resizeDock: (dock, size) =>
       set((s) => ({ threadLayout: resizeDock(s.threadLayout, dock, size) })),
     toggleMetadata: () => set((s) => ({ threadLayout: toggleMetadata(s.threadLayout) })),
@@ -668,9 +833,10 @@ export const useStore = create<AppState>((set, get) => {
         current.prompt === preset.prompt &&
         current.planMode === preset.planMode
       ) {
+        get().dismissSidebar();
         return;
       }
-      set({ activeDocId: null, newThreadPreset: preset });
+      set({ newThreadPreset: preset, sidebarOverlay: null });
     },
 
     closeNewThread: () => {
@@ -681,13 +847,17 @@ export const useStore = create<AppState>((set, get) => {
       if (activeThreadId !== null) {
         openThread(activeThreadId);
       } else {
-        set({ newThreadPreset: null });
+        set({ newThreadPreset: null, sidebarOverlay: null });
       }
     },
 
-    openSettings: () => set({ isSettingsOpen: true }),
+    openSettings: () =>
+      set((s) => ({
+        isSettingsOpen: true,
+        sidebarOverlay: isPinned(s.sidebarLayout, "navigation") ? null : "navigation",
+      })),
 
-    closeSettings: () => set({ isSettingsOpen: false }),
+    closeSettings: () => set({ isSettingsOpen: false, sidebarOverlay: null }),
 
     archiveThread: async (threadId) => {
       if (get().activeThreadId === threadId) {
@@ -697,6 +867,37 @@ export const useStore = create<AppState>((set, get) => {
         await api.threads.archive(threadId);
       } catch (error) {
         fail("Archive failed")(error);
+      }
+    },
+
+    organizeThread: async (threadId, change) => {
+      try {
+        const thread = await api.threads.organize(threadId, change);
+        get().upsertThread(thread);
+        if (threadIsResting(thread) && !("pinned" in change) && get().activeThreadId === threadId) {
+          get().closeThread();
+        }
+      } catch (error) {
+        fail("Update failed")(error);
+      }
+    },
+
+    regenerateTitle: async (threadId) => {
+      get().addNotification({ message: "Writing a new title…", type: "info" });
+      try {
+        get().upsertThread(await api.threads.regenerateTitle(threadId));
+      } catch (error) {
+        fail("Couldn’t write a title")(error);
+      }
+    },
+
+    moveThreadToProject: async (threadId, projectId) => {
+      try {
+        get().upsertThread(await api.threads.moveToProject(threadId, projectId));
+        if (get().activeThreadId === threadId) get().openThread(threadId);
+        get().setDiff(threadId, await api.threads.getDiff(threadId));
+      } catch (error) {
+        fail("Move failed")(error);
       }
     },
 
@@ -729,7 +930,7 @@ export const useStore = create<AppState>((set, get) => {
     },
 
     openArchive: () => {
-      set({ isArchiveOpen: true });
+      set({ isArchiveOpen: true, sidebarOverlay: null });
     },
 
     closeArchive: () => set({ isArchiveOpen: false }),
@@ -770,7 +971,7 @@ export const useStore = create<AppState>((set, get) => {
       }
     },
 
-    openShell: (projectId) => set({ shellProjectId: projectId }),
+    openShell: (projectId) => set({ shellProjectId: projectId, sidebarOverlay: null }),
 
     closeShell: () => set({ shellProjectId: null }),
 
@@ -874,8 +1075,16 @@ export const selectActiveThread = (s: AppState): ProjectThread | null =>
 // Persist the split layout. Dragging a divider fires many updates; write once it settles.
 let layoutSaveTimer: ReturnType<typeof setTimeout> | undefined;
 useStore.subscribe((state, previous) => {
+  if (
+    state.sidebarLayout.pins !== previous.sidebarLayout.pins ||
+    state.sidebarLayout.navigationOpen !== previous.sidebarLayout.navigationOpen
+  ) {
+    saveSidebarLayout(state.sidebarLayout);
+  }
   if (state.threadLayout !== previous.threadLayout) {
     clearTimeout(layoutSaveTimer);
-    layoutSaveTimer = setTimeout(() => saveThreadLayout(state.threadLayout), 300);
+    if (state.threadLayout.size === previous.threadLayout.size)
+      saveThreadLayout(state.threadLayout);
+    else layoutSaveTimer = setTimeout(() => saveThreadLayout(state.threadLayout), 300);
   }
 });

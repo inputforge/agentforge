@@ -1,11 +1,11 @@
 # AgentForge Docs
 
-AgentForge runs AI coding agents as threads across your repositories and tracks their work
-as tasks on one board.
+AgentForge runs coding agents in project threads. Delegate from chat, inspect each run and open
+the files and documents it produced.
 
 ## Guides
 
-- [Quickstart](./quickstart.md) — Install, add a repo, and start your first thread
-- [Workflow](./workflow.md) — Threads, tasks, the board, and review
+- [Quickstart](./quickstart.md) — Install, add a folder, and start your first thread
+- [Workflow](./workflow.md) — Threads, subagents, artifacts, review and recovery
 - [Agents](./agents.md) — Supported agents, prompting tips, and how worktrees work
 - [Configuration](./configuration.md) — Projects, environment variables, and data storage

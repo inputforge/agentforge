@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, test, vi } from "vitest";
 
-import { closeDb, initDb, projectStmts, threadStmts } from "../db/index.ts";
+import { delegationStmts, closeDb, initDb, projectStmts, threadStmts } from "../db/index.ts";
 import { AcpConnection } from "./acpConnection.ts";
 import { discoverConfig } from "./agentConfig.ts";
 import { resolveAntigravityPath } from "./antigravityExecutable.ts";
@@ -503,3 +503,234 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
   },
 );
+
+test("a delegated turn wakes its parent once and keeps its outcome across follow-ups", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "af-delegation-"));
+  const script = join(dir, "agent.cjs");
+  const service = new ThreadService(() => undefined, dir);
+  const ids: string[] = [];
+  try {
+    await writeFile(script, fakeAgent);
+    initDb(dir);
+    projectStmts.insert.run({
+      id: "project",
+      name: "Example",
+      localPath: dir,
+      baseBranch: "main",
+      repoUrl: "",
+      createdAt: 0,
+    });
+    const input = {
+      agentType: "custom",
+      customCommand: `"${process.execPath}" "${script}"`,
+      projectId: "project",
+      mode: "local",
+      planMode: false,
+      prompt: "",
+    } as const;
+    const parent = await service.create(input);
+    ids.push(parent.id);
+    const child = await service.create(input, undefined, {
+      kind: "agent",
+      action: "delegation",
+      sender: { id: parent.id, title: parent.title },
+    });
+    ids.push(child.id);
+    expect(delegationStmts.get(child.id)?.status).toBe("created");
+    await service.sendCrossThreadMessage(child.id, parent, "Investigate");
+    expect(threadSessions.getChat(child.id).agentforgeTools).toBe(false);
+    expect(threadSessions.getChat(child.id).userMessages).toMatchObject([
+      { userText: "Investigate", origin: { action: "delegation", sender: { id: parent.id } } },
+    ]);
+    expect(delegationStmts.get(child.id)?.status).toBe("running");
+    await writeFile(join(dir, "release"), "");
+    await expect.poll(() => threadSessions.getChat(parent.id).userMessages.length).toBe(1);
+    expect(threadSessions.getChat(parent.id).userMessages[0].origin).toMatchObject({
+      action: "result",
+      sender: { id: child.id },
+      outcome: "completed",
+    });
+    const record = delegationStmts.get(child.id);
+    expect(record).toMatchObject({
+      status: "completed",
+      parentId: parent.id,
+      finishedAt: expect.any(Number),
+    });
+    await service.sendCrossThreadMessage(child.id, parent, "One more question");
+    await threadSessions.whenIdle(child.id);
+    expect(delegationStmts.get(child.id)).toEqual(record);
+    expect(threadSessions.getChat(parent.id).userMessages).toHaveLength(1);
+
+    // The owner closes the child while restart is waiting for the old process to exit.
+    const restarting = service.restart(child.id);
+    await Promise.all([
+      service.closeAgent(parent.id, child.id),
+      expect(restarting).rejects.toThrow("closed"),
+    ]);
+    expect(threadSessions.isLive(child.id)).toBe(false);
+    expect(threadStmts.get(child.id)?.archivedAt).toEqual(expect.any(Number));
+    expect(delegationStmts.get(child.id)).toEqual(record);
+    expect(threadSessions.getChat(parent.id).userMessages).toHaveLength(1);
+  } finally {
+    await Promise.all(ids.map((id) => threadSessions.stop(id)));
+    closeDb();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test.each(["complete", "close", "startup", "failed", "parent archived", "shutdown"] as const)(
+  "disposable subagent %s releases its ACP process and settles exactly once",
+  async (scenario) => {
+    const dir = await mkdtemp(join(tmpdir(), "af-disposable-"));
+    const script = join(dir, "agent.cjs");
+    const service = new ThreadService(() => undefined, dir);
+    const ids: string[] = [];
+    try {
+      await writeFile(script, fakeAgent);
+      initDb(dir);
+      projectStmts.insert.run({
+        id: "project",
+        name: "Example",
+        localPath: dir,
+        baseBranch: "main",
+        repoUrl: "",
+        createdAt: 0,
+      });
+      const input = {
+        agentType: "custom",
+        customCommand: `"${process.execPath}" "${script}"`,
+        projectId: "project",
+        mode: "local",
+        planMode: false,
+        prompt: "",
+      } as const;
+      const parent = await service.create(input);
+      ids.push(parent.id);
+      const child = await service.create(
+        {
+          ...input,
+          prompt: "Check files",
+          ...(scenario === "failed" && {
+            customCommand: `"${process.execPath}" "${dir}/missing.cjs"`,
+          }),
+        },
+        undefined,
+        {
+          kind: "agent",
+          action: "delegation",
+          lifetime: "disposable",
+          sender: { id: parent.id, title: parent.title },
+        },
+      );
+      ids.push(child.id);
+      let idle = false;
+      const wait = threadSessions.whenIdle(child.id).then(() => {
+        idle = true;
+      });
+      if (scenario === "startup") {
+        await service.closeAgent(parent.id, child.id);
+      } else if (scenario !== "failed") {
+        await expect.poll(() => threadSessions.getChat(child.id).sessionId).toBeTruthy();
+        await expect(service.restart(child.id)).rejects.toThrow("cannot be restarted");
+        expect(idle).toBe(false);
+        if (scenario === "close") await service.closeAgent(parent.id, child.id);
+        if (scenario === "parent archived") {
+          await service.archive(parent.id);
+          await service.unarchive(parent.id);
+        }
+        if (scenario === "shutdown") await threadSessions.shutdown(2500);
+      }
+      await writeFile(join(dir, "release"), "");
+      await wait;
+      await threadSessions.whenIdle(parent.id);
+      const outcome =
+        scenario === "failed"
+          ? "failed"
+          : scenario === "complete"
+            ? "completed"
+            : scenario === "shutdown"
+              ? "interrupted"
+              : "cancelled";
+      expect(threadSessions.isLive(child.id)).toBe(false);
+      expect(threadSessions.getChat(child.id).userMessages).toMatchObject([
+        { userText: "Check files", origin: { kind: "agent", action: "delegation" } },
+      ]);
+      expect(threadStmts.get(child.id)).toMatchObject({
+        archivedAt: expect.any(Number),
+        sessionId: null,
+        unread: false,
+      });
+      expect(delegationStmts.get(child.id)).toMatchObject({
+        lifetime: "disposable",
+        status: outcome,
+      });
+      await service.closeAgent(parent.id, child.id);
+      if (scenario === "parent archived" || scenario === "shutdown") {
+        expect(threadSessions.isLive(parent.id)).toBe(false);
+        expect(threadSessions.getChat(parent.id).userMessages).toEqual([]);
+      } else {
+        expect(threadSessions.getChat(parent.id).userMessages).toMatchObject([
+          { origin: { action: "result", outcome, sender: { id: child.id } } },
+        ]);
+      }
+      expect(threadStmts.listArchived()).toEqual([]);
+    } finally {
+      await Promise.all(ids.map((id) => threadSessions.discard(id)));
+      closeDb();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("a failed provider launch keeps the first request, including attachment names, after reopening", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "af-unavailable-"));
+  const service = new ThreadService(() => undefined, dir);
+  initDb(dir);
+  try {
+    projectStmts.insert.run({
+      id: "project",
+      name: "Example",
+      localPath: dir,
+      baseBranch: "main",
+      repoUrl: "",
+      createdAt: 1,
+    });
+    const path = join(dir, "notes.txt");
+    await writeFile(path, "Local notes");
+    const input = {
+      agentType: "custom",
+      customCommand: '"' + join(dir, "unavailable") + '"',
+      projectId: "project",
+      mode: "local",
+      planMode: false,
+    } as const;
+    const thread = await service.create({
+      ...input,
+      prompt: "Review these notes",
+      attachments: [{ name: "notes.txt", path }],
+    });
+    await threadSessions.whenIdle(thread.id);
+    expect(threadStmts.get(thread.id)?.status).toBe("error");
+    await threadSessions.discard(thread.id);
+    expect(threadSessions.getChat(thread.id)).toMatchObject({
+      status: "failed",
+      lastError: expect.any(String),
+      userMessages: [
+        {
+          seq: 1,
+          origin: { kind: "user" },
+          userText: "Review these notes",
+          attachments: ["notes.txt"],
+        },
+      ],
+    });
+    expect(threadStmts.loadChatState(thread.id)).not.toContain(path);
+    const empty = await service.create({ ...input, prompt: "" });
+    await expect(service.send(empty.id, "Investigate the build. Report back.")).rejects.toThrow();
+    expect(threadStmts.get(empty.id)?.title).toBe("Investigate the build.");
+    expect(threadSessions.getChat(empty.id).userMessages).toHaveLength(1);
+  } finally {
+    closeDb();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

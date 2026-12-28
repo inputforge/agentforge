@@ -72,6 +72,7 @@
   --text-xl--line-height: 1.75rem;
 
   --animate-fade-in: fade-in 0.15s ease-out;
+  --animate-reveal: reveal 0.15s ease-out;
   --animate-slide-in-right: slide-in-right 0.25s ease-out;
   --animate-slide-in-bottom: slide-in-bottom 0.25s ease-out;
   --animate-status-pulse: status-pulse 1.2s ease-in-out infinite;
@@ -94,6 +95,12 @@
     to {
       opacity: 1;
       transform: translateY(0);
+    }
+  }
+
+  @keyframes reveal {
+    from {
+      opacity: 0;
     }
   }
 
@@ -145,24 +152,6 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
-  ::-webkit-scrollbar {
-    width: 0.5rem;
-    height: 0.5rem;
-  }
-
-  ::-webkit-scrollbar-track {
-    background: transparent;
-  }
-
-  ::-webkit-scrollbar-thumb {
-    background: var(--color-line-strong);
-    border-radius: 0.25rem;
-  }
-
-  ::-webkit-scrollbar-thumb:hover {
-    background: var(--color-fg-faint);
-  }
-
   ::selection {
     background: color-mix(in oklab, var(--color-accent) 30%, transparent);
   }
@@ -196,6 +185,20 @@
     padding-left: max(1rem, env(titlebar-area-x, 0px));
   }
 
+  .pane-bar {
+    padding-inline: 1rem;
+  }
+
+  /* Keep the native lights and toggle clear without moving the pane title.
+     Settings also leaves room for the back button.
+
+     A margin, not padding: drag regions combine in DOM order and ignore z-index, so a
+     pane bar reaching under the sidebar's controls would take their clicks as drags. */
+  .app-sidebar:is([data-collapsed], [data-overlay]) + main .pane-bar {
+    margin-left: calc(max(1rem, env(titlebar-area-x, 0px)) + var(--sidebar-controls, 2.5rem));
+    padding-left: 0;
+  }
+
   /* A drag region away from the traffic lights (the content pane's top bar): no inset. */
   .app-drag {
     -webkit-app-region: drag;
@@ -205,6 +208,27 @@
      the title bar grows later — a button added here stays clickable by default. */
   :is(.app-titlebar, .app-drag) :where(a, button, input, select, textarea, label, [role="button"]) {
     -webkit-app-region: no-drag;
+  }
+
+  /* Both the messages and the composer floating over them measure from the
+     same pane. A vertical scrollbar must never shift one relative to the other. */
+  .chat-frame {
+    container-type: inline-size;
+    --aside: 0rem;
+  }
+
+  .chat-with-metadata {
+    --aside: 18rem;
+  }
+
+  .chat-measure {
+    --measure: min(45rem, 100cqi - var(--aside) - 2rem);
+    width: var(--measure);
+    margin-left: min((100cqi - var(--measure)) / 2, 100cqi - var(--measure) - var(--aside) - 1rem);
+  }
+
+  .sidebar-row {
+    @apply flex h-9 w-full min-w-0 items-center gap-2 pr-4 text-left -outline-offset-2 transition-colors;
   }
 
   .panel {
@@ -274,9 +298,9 @@
   }
 
   /* xterm.js overrides — selectors verified against xterm v6 DOM structure.
-     Zeroing the viewport scrollbar prevents xterm's programmatic scrollbar-
-     width probe from picking up our global scrollbar rule, which would otherwise
-     make the terminal screen narrower than the container. */
+     Zeroing the viewport scrollbar keeps xterm's scrollbar-width probe at 0 when
+     the system draws classic scrollbars, which would otherwise make the terminal
+     screen narrower than the container. */
   .xterm .xterm-viewport {
     background-color: transparent !important;
   }

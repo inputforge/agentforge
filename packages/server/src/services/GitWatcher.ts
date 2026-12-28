@@ -62,7 +62,11 @@ class GitWatcher {
   watchThread(thread: Thread): void {
     const base = diffBase(thread);
     this.addWatcher(`thread:${thread.id}`, thread.cwd, true, (filename) => {
-      if (filename.startsWith(".git") || filename.startsWith(".agentforge/")) {
+      if (
+        filename === ".git" ||
+        filename.startsWith(".git/") ||
+        filename.startsWith(".agentforge/worktrees/")
+      ) {
         return;
       }
       this.debounce(`diff:${thread.id}`, () => this.pushDiff(thread.id, thread.cwd, base), 800);
@@ -99,6 +103,13 @@ class GitWatcher {
           onFile(filename.replaceAll(/\\/g, "/"));
         }
       });
+      // FSEvents can report resource exhaustion after watch() has succeeded.
+      // An unavailable watch should leave the checkout usable for manual refresh.
+      w.on("error", (error) => {
+        if (this.watchers.get(key) === w) this.watchers.delete(key);
+        w.close();
+        log.warn("watch failed", { dir, recursive, ...errorMeta(error) });
+      });
       this.watchers.set(key, w);
     } catch (error) {
       log.warn("watch failed", { dir, recursive, ...errorMeta(error) });
@@ -129,6 +140,9 @@ class GitWatcher {
     if (filename.startsWith("refs/heads/") || filename === "HEAD" || filename === "packed-refs") {
       this.debounce(`${ns}branches-updated`, branchesUpdated, 200);
     }
+    if (filename === "HEAD" || filename === "index") {
+      this.debounce(ns + "local", () => this.onRefChanged(projectId, "HEAD"), 300);
+    }
     if (filename === "packed-refs") {
       this.debounce(`${ns}packed-refs`, () => this.onRefChanged(projectId), 300);
     }
@@ -136,10 +150,15 @@ class GitWatcher {
 
   private onRefChanged(projectId: string, ref?: string): void {
     for (const thread of threadStmts.listByProject(projectId)) {
-      if (thread.archivedAt !== null || thread.mode !== "worktree") {
+      if (thread.archivedAt !== null || thread.lifetime === "disposable") {
         continue;
       }
-      if (ref === undefined || thread.branch === ref || thread.baseBranch === ref) {
+      if (
+        thread.mode === "local" ||
+        ref === undefined ||
+        thread.branch === ref ||
+        thread.baseBranch === ref
+      ) {
         this.debounce(
           `diff:${thread.id}`,
           () => this.pushDiff(thread.id, thread.cwd, diffBase(thread)),

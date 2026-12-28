@@ -20,6 +20,8 @@ const SPACING_UTILITY =
   "-?(?:p|px|py|ps|pe|pt|pr|pb|pl|m|mx|my|ms|me|mt|mr|mb|ml|gap|gap-x|gap-y|space-x|space-y|w|h|size|min-w|min-h|max-w|max-h|top|right|bottom|left|inset|inset-x|inset-y|translate-x|translate-y|basis|scroll-m|scroll-p)";
 
 interface Rule {
+  /** A directory under src where the pattern is fine. */
+  allowedIn?: string;
   pattern: RegExp;
   /** Return a message when the match is off-grid, or null when it is fine. */
   check: (match: RegExpExecArray) => string | null;
@@ -57,13 +59,22 @@ const COLOR_UTILITY =
 
 const designRules: Rule[] = [
   {
+    check: (m) => `\`${m[0]}\`: size in units; page columns are max-w-180 (DESIGN.md: Density)`,
+    pattern: /(?<![\w-])max-w-(?:\d?xs|sm|md|lg|\d?xl|prose)(?![\w-])/g,
+  },
+  {
+    allowedIn: join("components", "layout"),
+    check: () => "`app-titlebar`: use layout/SidebarFrame (DESIGN.md: Layout)",
+    pattern: /(?<![\w-])app-titlebar(?![\w-])/g,
+  },
+  {
     check: () =>
       "`<select>`: use ui/Select; native menus are drawn by the OS (DESIGN.md: Components)",
     pattern: /<select\b/g,
   },
   {
     check: (m) =>
-      `\`${m[0]}\`: rounded (controls), rounded-lg (floating layers) or rounded-full (dots) only (DESIGN.md: Shape)`,
+      `\`${m[0]}\`: rounded (controls), rounded-lg (floating layers) or rounded-full (dots and avatars) only (DESIGN.md: Shape)`,
     // Sides and corners of the allowed radii are fine: `rounded-l`, `rounded-t-lg`.
     pattern:
       /(?<![\w-])rounded-(?!(?:(?:[tb][lr]|[tblr])(?:-(?:lg|full))?|lg|full)(?![\w-]))[a-z0-9-]+/g,
@@ -139,6 +150,7 @@ for (const file of sourceFiles(rendererRoot)) {
     ? [...(extname(file) === ".css" ? cssRules : []), ...classRules]
     : [...classRules, ...designRules];
   for (const rule of rules) {
+    if (rule.allowedIn && file.startsWith(join(rendererRoot, rule.allowedIn))) continue;
     for (const match of text.matchAll(rule.pattern)) {
       const message = rule.check(match as RegExpExecArray);
       if (message) {

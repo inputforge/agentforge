@@ -41,6 +41,9 @@ export type AcpTurnStatus = "idle" | "running" | "completed" | "failed";
 
 export interface AcpMessage {
   id: string;
+  /** Set on the final reply when the provider finishes its turn. */
+  completedAt?: number;
+  durationMs?: number;
   text: string;
   seq?: number;
 }
@@ -48,7 +51,19 @@ export interface AcpMessage {
 export type PromptOrigin =
   | { kind: "user" }
   | { kind: "app" }
-  | { kind: "agent"; action: "message" | "delegation"; sender: Pick<Thread, "id" | "title"> };
+  | {
+      kind: "agent";
+      action: "message" | "delegation";
+      sender: Pick<Thread, "id" | "title">;
+      lifetime?: SubagentLifetime;
+    }
+  | {
+      kind: "agent";
+      action: "result";
+      sender: Pick<Thread, "id" | "title">;
+      outcome: DelegationOutcome;
+      artifacts: ArtifactReference[];
+    };
 
 export interface AcpUserMessage {
   id: string;
@@ -97,6 +112,8 @@ export interface ThreadChatState {
   queuedDecisionIds?: string[];
   /** The live agent takes messages into a running turn (ACP `_session/steering`). */
   steerable?: boolean;
+  /** The last successful provider handshake registered the AgentForge MCP tools. */
+  agentforgeTools?: boolean;
   /** The plan a plan-mode thread offered via ExitPlanMode, as markdown. */
   plan: string | null;
   lastError: string | null;
@@ -130,6 +147,7 @@ export interface DocRevision {
 }
 
 export interface ProjectDocSummary extends DocRevision {
+  contributorThreadIds?: string[];
   id: string;
   projectId: string;
 }
@@ -149,10 +167,53 @@ export interface DocContent {
  */
 export type ThreadMode = "local" | "worktree";
 
-/**
- * Process-level state. `idle` means the agent is waiting for a prompt (or not started);
- * `error` means it died or its last turn failed.
- */
+/** A link to the exact revision an agent shared with its parent. */
+export interface ArtifactReference {
+  id: string;
+  title: string;
+  revision: number;
+  projectId: string;
+  kind: "document" | "file";
+}
+
+export interface FileArtifact extends ArtifactReference {
+  kind: "file";
+  threadId: string;
+  author: string;
+  /** Checkout-relative, with / separators on every platform. */
+  path: string;
+  mimeType: string;
+  size: number;
+  updatedAt: number;
+}
+
+export interface FileArtifactContent extends FileArtifact {
+  bytes: Uint8Array;
+}
+
+export type SubagentLifetime = "persistent" | "disposable";
+export type DelegationOutcome = "completed" | "failed" | "cancelled" | "interrupted";
+
+export interface DelegationRecord {
+  threadId: string;
+  parentId: string;
+  kind: "worker" | "scout" | "verifier";
+  lifetime: SubagentLifetime;
+  status: "created" | "running" | DelegationOutcome;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  result: string | null;
+}
+
+export interface Subagent extends DelegationRecord {
+  title: string;
+  agentType: AgentType;
+  projectId: string;
+  archivedAt: number | null;
+}
+
+/** Process state is independent of the initial assignment's outcome. */
 export type ThreadStatus = "idle" | "running" | "error";
 
 export interface Initiative {
@@ -248,6 +309,8 @@ export interface AssignmentVerification {
 
 /** A conversation with one agent. The unit of work in AgentForge. */
 export interface Thread {
+  parentThreadId?: string;
+  lifetime?: SubagentLifetime;
   id: string;
   /** null for the system chat: it works across every project, in no checkout. */
   projectId: string | null;
@@ -257,7 +320,7 @@ export interface Thread {
   mode: ThreadMode;
   /** Read-only research: the agent runs in plan mode and offers a plan instead of editing. */
   planMode: boolean;
-  /** Where the agent runs. A verifier can share its implementation worker’s checkout. */
+  /** A disposable agent shares its parent's checkout. A verifier shares its worker's checkout. */
   cwd: string;
   /** Worktree threads only. */
   branch: string | null;
@@ -266,6 +329,11 @@ export interface Thread {
   status: ThreadStatus;
   /** A turn ended since the user last looked at this thread. */
   unread: boolean;
+  pinned?: boolean;
+  /** The user is done with it for now. New activity clears this. */
+  settledAt?: number;
+  /** Out of the way until this time, or until new activity. */
+  snoozedUntil?: number;
   initiative: Initiative | null;
   assignment: Assignment | null;
   verification?: AssignmentVerification;
@@ -442,4 +510,4 @@ export interface IssueImport {
 }
 
 /** A thread view side panel. Chat is the main pane and is never a panel. */
-export type ThreadPanel = "diff" | "shell" | "tasks" | "initiative";
+export type ThreadPanel = "subagents" | "artifacts" | "diff" | "shell" | "tasks" | "initiative";

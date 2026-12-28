@@ -48,6 +48,11 @@ buildDependenciesFromSource: false
 # both failures are silent-until-runtime otherwise.
 afterPack: scripts/afterPack.cjs
 
+protocols:
+  - name: AgentForge link
+    schemes:
+      - agentforge
+
 mac:
   category: public.app-category.developer-tools
   # The app spawns agent CLIs and PTYs, which is exactly what hardened runtime

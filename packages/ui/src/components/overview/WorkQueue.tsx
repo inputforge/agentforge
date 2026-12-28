@@ -3,7 +3,7 @@ import { ArrowUpRight, Check, ChevronRight, Circle, CircleCheck } from "lucide-r
 import { useCallback, useState } from "react";
 import type { ReactNode } from "react";
 
-import { relativeTime } from "../../lib/relativeTime";
+import { RelativeTime } from "../ui/RelativeTime";
 import type { WorkItem, WorkMark, WorkQueueItems } from "../../lib/workItems";
 import { useStore } from "../../store";
 import type { Task } from "../../types";
@@ -37,7 +37,7 @@ function LeadingMark({ mark, unread }: { mark: WorkMark; unread?: boolean }) {
 function Trailing({ updatedAt, rotate }: { updatedAt: number; rotate?: boolean }) {
   return (
     <span className="flex h-5 shrink-0 items-center gap-2 text-xs text-fg-faint">
-      {relativeTime(updatedAt)}
+      <RelativeTime at={updatedAt} />
       <ChevronRight
         size={16}
         className={clsx("transition-transform group-hover:text-accent", rotate && "rotate-90")}

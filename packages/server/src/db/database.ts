@@ -3,9 +3,15 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 
 import type {
+  ArtifactReference,
   AssignmentReport,
+  DelegationRecord,
+  DelegationOutcome,
+  Subagent,
   AssignmentVerification,
   DiffComment,
+  FileArtifact,
+  FileArtifactContent,
   DocRevision,
   InitiativeActivity,
   InitiativeDecision,
@@ -231,12 +237,73 @@ export const initiativeActivityStmts = {
   },
 };
 
+const FILE_COLS = `id, project_id AS projectId, thread_id AS threadId, author, path, title, revision,
+  'file' AS kind, mime_type AS mimeType, length(bytes) AS size, updated_at AS updatedAt`;
+
+export const fileArtifactStmts = {
+  latest(threadId: string, path: string) {
+    return q<FileArtifact & { hash: string }>(`SELECT ${FILE_COLS},content_hash AS hash
+      FROM file_artifact_revisions WHERE thread_id=? AND path=? ORDER BY revision DESC LIMIT 1`).get(
+      threadId,
+      path,
+    );
+  },
+  insert(file: FileArtifact, hash: string, bytes: Uint8Array) {
+    q(`INSERT INTO file_artifact_revisions
+      (project_id,id,revision,thread_id,author,path,title,mime_type,content_hash,updated_at,bytes)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
+      file.projectId,
+      file.id,
+      file.revision,
+      file.threadId,
+      file.author,
+      file.path,
+      file.title,
+      file.mimeType,
+      hash,
+      file.updatedAt,
+      bytes,
+    );
+  },
+  list(filter: { projectId: string } | { threadId: string }) {
+    const byProject = "projectId" in filter;
+    return q<FileArtifact>(`SELECT ${FILE_COLS} FROM file_artifact_revisions AS f
+      WHERE ${byProject ? "project_id" : "thread_id"}=? AND revision=(
+        SELECT MAX(revision) FROM file_artifact_revisions WHERE project_id=f.project_id AND id=f.id
+      ) ORDER BY updated_at DESC, id`).all(byProject ? filter.projectId : filter.threadId);
+  },
+  read(projectId: string, id: string, revision?: number) {
+    return q<FileArtifactContent>(`SELECT ${FILE_COLS}, bytes FROM file_artifact_revisions
+      WHERE project_id=? AND id=? AND (? IS NULL OR revision=?) ORDER BY revision DESC LIMIT 1`).get(
+      projectId,
+      id,
+      revision ?? null,
+      revision ?? null,
+    );
+  },
+};
+
 const DOC_REVISION_COLS = `
   revision, title, author, author_thread_id AS authorThreadId, updated_at AS updatedAt
 `;
 const DOC_SUMMARY_COLS = `doc_id AS id, project_id AS projectId, ${DOC_REVISION_COLS}`;
 
 export const projectDocStmts = {
+  contributions(projectId: string) {
+    return q<{ id: string; threadId: string }>(
+      `SELECT DISTINCT doc_id AS id,author_thread_id AS threadId FROM project_doc_revisions WHERE project_id=? AND author_thread_id IS NOT NULL`,
+    ).all(projectId);
+  },
+  artifacts(threadId: string) {
+    return q<ArtifactReference>(
+      `SELECT 'document' AS kind, doc_id AS id, title, revision, project_id AS projectId
+       FROM project_doc_revisions AS doc
+       WHERE author_thread_id=? AND revision=(
+         SELECT MAX(revision) FROM project_doc_revisions
+         WHERE project_id=doc.project_id AND doc_id=doc.doc_id AND author_thread_id=doc.author_thread_id
+       ) ORDER BY updated_at DESC`,
+    ).all(threadId);
+  },
   list(projectId: string): ProjectDocSummary[] {
     return q<ProjectDocSummary>(`
       SELECT ${DOC_SUMMARY_COLS} FROM project_doc_revisions AS doc
@@ -285,8 +352,18 @@ export const projectDocStmts = {
 
 interface RawThread extends Omit<
   Thread,
-  "assignment" | "initiative" | "planMode" | "unread" | "verification"
+  | "assignment"
+  | "initiative"
+  | "pinned"
+  | "planMode"
+  | "settledAt"
+  | "snoozedUntil"
+  | "unread"
+  | "verification"
 > {
+  pinned: number;
+  settledAt: number | null;
+  snoozedUntil: number | null;
   verification: string | null;
   planMode: number;
   unread: number;
@@ -300,6 +377,8 @@ interface RawThread extends Omit<
 }
 
 const THREAD_COLS = `
+  (SELECT lifetime FROM delegations WHERE threadId=threads.id) AS lifetime,
+  (SELECT parentId FROM delegations WHERE threadId=threads.id) AS parentThreadId,
   id,
   project_id  AS projectId,
   title,
@@ -312,6 +391,9 @@ const THREAD_COLS = `
   base_branch AS baseBranch,
   status,
   unread,
+  pinned,
+  settled_at AS settledAt,
+  snoozed_until AS snoozedUntil,
   initiative_goal AS initiativeGoal,
   initiative_decision AS initiativeDecision,
   coordinator_id AS coordinatorId,
@@ -328,6 +410,8 @@ const THREAD_COLS = `
 
 // node:sqlite rows have a null prototype; spreading hands callers ordinary objects.
 function mapThread({
+  parentThreadId,
+  lifetime,
   initiativeGoal,
   initiativeDecision,
   coordinatorId,
@@ -336,10 +420,17 @@ function mapThread({
   assignmentStatus,
   assignmentSummary,
   verification,
+  pinned,
+  settledAt,
+  snoozedUntil,
   ...row
 }: RawThread): Thread {
   return {
     ...row,
+    ...(parentThreadId && { parentThreadId, lifetime }),
+    ...(pinned === 1 && { pinned: true }),
+    ...(settledAt !== null && { settledAt }),
+    ...(snoozedUntil !== null && { snoozedUntil }),
     ...(verification && { verification: JSON.parse(verification) as AssignmentVerification }),
     initiative: initiativeGoal
       ? {
@@ -370,7 +461,8 @@ function mapThread({
 export const threadStmts = {
   archive: (id: string, archivedAt: number): Changes =>
     q(
-      `UPDATE threads SET archived_at = $archivedAt, updated_at = $archivedAt, unread = 0
+      `UPDATE threads SET archived_at = $archivedAt, updated_at = $archivedAt, unread = 0,
+         settled_at = NULL, snoozed_until = NULL
        WHERE id = $id AND archived_at IS NULL`,
     ).run({ $archivedAt: archivedAt, $id: id }),
   delete: (id: string): void => {
@@ -381,8 +473,9 @@ export const threadStmts = {
     return row ? mapThread(row) : null;
   },
   insert: (thread: Thread): void => {
-    q(
-      `INSERT INTO threads (id, project_id, title, agent_type, command, mode, plan_mode, cwd,
+    const write = () => {
+      q(
+        `INSERT INTO threads (id, project_id, title, agent_type, command, mode, plan_mode, cwd,
                             branch, base_branch, status, unread, session_id, archived_at,
                             created_at, updated_at, initiative_goal, initiative_decision,
                             coordinator_id, assignment_task_id, assignment_brief,
@@ -392,34 +485,46 @@ export const threadStmts = {
                $createdAt, $updatedAt, $initiativeGoal, $initiativeDecision,
                $coordinatorId, $assignmentTaskId, $assignmentBrief,
                $assignmentStatus, $assignmentSummary, $verification)`,
-    ).run({
-      $agentType: thread.agentType,
-      $archivedAt: thread.archivedAt,
-      $assignmentBrief: thread.assignment?.brief ?? null,
-      $assignmentStatus: thread.assignment?.report?.status ?? null,
-      $assignmentSummary: thread.assignment?.report?.summary ?? null,
-      $assignmentTaskId: thread.assignment?.taskId ?? null,
-      $baseBranch: thread.baseBranch,
-      $branch: thread.branch,
-      $command: thread.command,
-      $coordinatorId: thread.assignment?.coordinatorId ?? null,
-      $createdAt: thread.createdAt,
-      $cwd: thread.cwd,
-      $id: thread.id,
-      $initiativeDecision: thread.initiative?.decision
-        ? JSON.stringify(thread.initiative.decision)
-        : null,
-      $initiativeGoal: thread.initiative?.goal ?? null,
-      $mode: thread.mode,
-      $planMode: thread.planMode ? 1 : 0,
-      $projectId: thread.projectId,
-      $sessionId: thread.sessionId,
-      $status: thread.status,
-      $title: thread.title,
-      $verification: thread.verification ? JSON.stringify(thread.verification) : null,
-      $unread: thread.unread ? 1 : 0,
-      $updatedAt: thread.updatedAt,
-    });
+      ).run({
+        $agentType: thread.agentType,
+        $archivedAt: thread.archivedAt,
+        $assignmentBrief: thread.assignment?.brief ?? null,
+        $assignmentStatus: thread.assignment?.report?.status ?? null,
+        $assignmentSummary: thread.assignment?.report?.summary ?? null,
+        $assignmentTaskId: thread.assignment?.taskId ?? null,
+        $baseBranch: thread.baseBranch,
+        $branch: thread.branch,
+        $command: thread.command,
+        $coordinatorId: thread.assignment?.coordinatorId ?? null,
+        $createdAt: thread.createdAt,
+        $cwd: thread.cwd,
+        $id: thread.id,
+        $initiativeDecision: thread.initiative?.decision
+          ? JSON.stringify(thread.initiative.decision)
+          : null,
+        $initiativeGoal: thread.initiative?.goal ?? null,
+        $mode: thread.mode,
+        $planMode: thread.planMode ? 1 : 0,
+        $projectId: thread.projectId,
+        $sessionId: thread.sessionId,
+        $status: thread.status,
+        $title: thread.title,
+        $verification: thread.verification ? JSON.stringify(thread.verification) : null,
+        $unread: thread.unread ? 1 : 0,
+        $updatedAt: thread.updatedAt,
+      });
+      if (thread.parentThreadId) {
+        delegationStmts.create(
+          thread.id,
+          thread.parentThreadId,
+          thread.verification ? "verifier" : thread.planMode ? "scout" : "worker",
+          thread.lifetime,
+        );
+      }
+    };
+    // Initiative activity may already wrap the insert in its own transaction.
+    if (thread.parentThreadId && !conn().isTransaction) inTransaction(write);
+    else write();
   },
   listVerifiers: (coordinatorId: string): Thread[] =>
     q<RawThread>(`SELECT ${THREAD_COLS} FROM threads
@@ -434,14 +539,18 @@ export const threadStmts = {
   list: (): ProjectThread[] =>
     q<RawThread>(
       `SELECT ${THREAD_COLS} FROM threads
-       WHERE archived_at IS NULL AND project_id IS NOT NULL ORDER BY updated_at DESC`,
+       WHERE archived_at IS NULL AND project_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM delegations WHERE threadId=threads.id AND lifetime='disposable')
+       ORDER BY updated_at DESC`,
     )
       .all()
       .map(mapThread) as ProjectThread[],
   listArchived: (): ProjectThread[] =>
     q<RawThread>(
       `SELECT ${THREAD_COLS} FROM threads
-       WHERE archived_at IS NOT NULL AND project_id IS NOT NULL ORDER BY archived_at DESC`,
+       WHERE archived_at IS NOT NULL AND project_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM delegations WHERE threadId=threads.id AND lifetime='disposable')
+       ORDER BY archived_at DESC`,
     )
       .all()
       .map(mapThread) as ProjectThread[],
@@ -522,9 +631,33 @@ export const threadStmts = {
   setSessionId: (id: string, sessionId: string): void => {
     q("UPDATE threads SET session_id = ? WHERE id = ?").run(sessionId, id);
   },
-  /** `updated_at` moves with status, so the most recently active thread sorts first. */
+  organize: (
+    id: string,
+    state: { pinned: boolean; settledAt?: number; snoozedUntil?: number; unread: boolean },
+  ): void => {
+    q(
+      "UPDATE threads SET pinned = ?, settled_at = ?, snoozed_until = ?, unread = ? WHERE id = ?",
+    ).run(
+      state.pinned ? 1 : 0,
+      state.settledAt ?? null,
+      state.snoozedUntil ?? null,
+      state.unread ? 1 : 0,
+      id,
+    );
+  },
+  listSnoozed: (): Thread[] =>
+    q<RawThread>(
+      `SELECT ${THREAD_COLS} FROM threads
+       WHERE snoozed_until IS NOT NULL AND archived_at IS NULL ORDER BY snoozed_until`,
+    )
+      .all()
+      .map(mapThread),
+  /** Activity moves `updated_at`, so the thread sorts first, and ends a settle or a snooze. */
   setStatus: (id: string, status: Thread["status"]): void => {
-    q("UPDATE threads SET status = ?, updated_at = ? WHERE id = ?").run(status, Date.now(), id);
+    q(
+      `UPDATE threads SET status = ?, updated_at = ?, settled_at = NULL, snoozed_until = NULL
+       WHERE id = ?`,
+    ).run(status, Date.now(), id);
   },
   setTitle: (id: string, title: string): void => {
     q("UPDATE threads SET title = ?, updated_at = ? WHERE id = ?").run(title, Date.now(), id);
@@ -537,6 +670,15 @@ export const threadStmts = {
       `UPDATE threads SET mode = 'worktree', cwd = ?, branch = ?, base_branch = ?, updated_at = ?
        WHERE id = ?`,
     ).run(cwd, branch, baseBranch, Date.now(), id);
+  },
+  setProject: (
+    id: string,
+    to: Pick<ProjectThread, "projectId" | "cwd" | "branch" | "baseBranch">,
+  ): void => {
+    q(
+      `UPDATE threads SET project_id = ?, cwd = ?, branch = ?, base_branch = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(to.projectId, to.cwd, to.branch, to.baseBranch, Date.now(), id);
   },
   unarchive: (id: string): Changes =>
     q(
@@ -837,4 +979,124 @@ export const pairingTokenStmts = {
       });
       return true;
     }),
+};
+
+// A delegation covers the initial assignment, including queued work. Later conversations
+// with the same thread must not reopen it or send another completion to its creator.
+export const delegationStmts = {
+  create(
+    threadId: string,
+    parentId: string,
+    kind: DelegationRecord["kind"],
+    lifetime: DelegationRecord["lifetime"] = "persistent",
+  ) {
+    q(
+      "INSERT INTO delegations(threadId,parentId,kind,status,createdAt,lifetime) VALUES(?,?,?,'created',?,?)",
+    ).run(threadId, parentId, kind, Date.now(), lifetime);
+  },
+  start(id: string) {
+    q(
+      "UPDATE remote_delegations SET status='running',startedAt=? WHERE threadId=? AND serverId IS NULL AND status='created'",
+    ).run(Date.now(), id);
+    q(
+      "UPDATE delegations SET status='running',startedAt=? WHERE threadId=? AND status='created'",
+    ).run(Date.now(), id);
+  },
+  finish(id: string, status: DelegationOutcome, result: string | null) {
+    q(
+      "UPDATE remote_delegations SET status=?,finishedAt=?,result=? WHERE threadId=? AND serverId IS NULL AND finishedAt IS NULL",
+    ).run(status, Date.now(), result, id);
+    return q<DelegationRecord>(
+      "UPDATE delegations SET status=?,finishedAt=?,result=? WHERE threadId=? AND finishedAt IS NULL RETURNING *",
+    ).get(status, Date.now(), result, id);
+  },
+  recover() {
+    q(
+      "UPDATE remote_delegations SET status='interrupted',finishedAt=? WHERE serverId IS NULL AND status='running'",
+    ).run(Date.now());
+    q(
+      "UPDATE delegations SET status='interrupted',finishedAt=? WHERE status='running' OR (status='created' AND lifetime='disposable')",
+    ).run(Date.now());
+  },
+  get(id: string) {
+    return q<DelegationRecord>("SELECT * FROM delegations WHERE threadId=?").get(id);
+  },
+  list(parent: string) {
+    return q<Subagent>(
+      `SELECT d.*, t.title, t.agent_type AS agentType, t.archived_at AS archivedAt,
+       t.project_id AS projectId FROM delegations d JOIN threads t ON t.id=d.threadId
+       WHERE d.parentId=? ORDER BY d.createdAt DESC`,
+    ).all(parent);
+  },
+};
+
+export type RemoteDelegation = Omit<DelegationRecord, "kind" | "lifetime"> & {
+  serverId: string | null;
+};
+export const remoteJobs = {
+  create(
+    threadId: string,
+    parentId: string,
+    serverId: string | null,
+    sourceId: string | null = null,
+  ) {
+    q(
+      "INSERT INTO remote_delegations(threadId,parentId,localId,serverId,createdAt,sourceId) VALUES(?,?,?,?,?,?)",
+    ).run(threadId, parentId, serverId ? parentId : threadId, serverId, Date.now(), sourceId);
+  },
+  get(id: string) {
+    return q<RemoteDelegation>("SELECT * FROM remote_delegations WHERE threadId=?").get(id);
+  },
+  pending() {
+    return q<RemoteDelegation>(
+      "SELECT * FROM remote_delegations WHERE serverId IS NOT NULL AND finishedAt IS NULL",
+    ).all();
+  },
+  list(parent: string) {
+    return q<RemoteDelegation>(
+      "SELECT *, 'worker' AS kind FROM remote_delegations WHERE serverId IS NOT NULL AND localId=? ORDER BY createdAt DESC",
+    ).all(parent);
+  },
+  update(row: RemoteDelegation) {
+    return q(
+      "UPDATE remote_delegations SET status=?, startedAt=?,finishedAt=?,result=? WHERE threadId=? AND serverId=? AND finishedAt IS NULL",
+    ).run(row.status, row.startedAt, row.finishedAt, row.result, row.threadId, row.serverId)
+      .changes;
+  },
+};
+
+export interface FleetPeer {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  deviceId: string;
+  secret: string;
+}
+export const fleetPeers = {
+  save(peer: FleetPeer) {
+    q(
+      "INSERT OR REPLACE INTO fleet_peers(id,name,host,port,deviceId,secret) VALUES(?,?,?,?,?,?)",
+    ).run(peer.id, peer.name, peer.host, peer.port, peer.deviceId, peer.secret);
+  },
+  list: () => q<FleetPeer>("SELECT * FROM fleet_peers").all(),
+  get: (id: string) => q<FleetPeer>("SELECT * FROM fleet_peers WHERE id=?").get(id),
+  remove: (id: string) => q("DELETE FROM fleet_peers WHERE id=?").run(id),
+  grant(source: string, name: string, deviceId: string, secret: string) {
+    q("INSERT INTO paired_devices(id,secret,name,paired_at,fleet_source) VALUES(?,?,?,?,?)").run(
+      deviceId,
+      secret,
+      name,
+      Date.now(),
+      source,
+    );
+  },
+  device: (source: string) =>
+    q<{ id: string }>("SELECT id FROM paired_devices WHERE fleet_source=?").get(source)?.id,
+  source: (id: string) =>
+    q<{ source: string | null }>(
+      "SELECT fleet_source AS source FROM paired_devices WHERE id=?",
+    ).get(id)?.source,
+  owns: (thread: string, source: string) =>
+    !!q("SELECT 1 FROM remote_delegations WHERE threadId=? AND sourceId=?").get(thread, source),
 };

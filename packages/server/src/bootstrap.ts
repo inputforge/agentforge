@@ -9,7 +9,7 @@
 import { join } from "node:path";
 
 import type { ServerHandlers } from "@agentforge/common/rpc";
-import { initDb, threadStmts } from "./db/index.ts";
+import { delegationStmts, initDb, threadStmts } from "./db/index.ts";
 import {
   broadcastNotification,
   createHandlers,
@@ -45,9 +45,12 @@ export interface StartBackendOptions {
  * and settles threads whose turn the last shutdown cut off.
  */
 function restoreThreads(): void {
+  // Recover in-flight chat state before retiring disposable sessions, which
+  // removes them from the live thread list.
   for (const thread of threadStmts.listRunning()) {
     threadSessions.recoverInterrupted(thread);
   }
+  delegationStmts.recover();
   for (const thread of threadStmts.list()) {
     gitWatcher.watchThread(thread);
   }
@@ -80,6 +83,7 @@ export async function startBackend(opts: StartBackendOptions): Promise<Backend> 
   gitWatcher.init(broadcastNotification);
   projects.watchAll();
   restoreThreads();
+  threads.wakeSnoozed();
 
   log.info("backend started", { dataDir: opts.dataDir });
 
@@ -88,6 +92,7 @@ export async function startBackend(opts: StartBackendOptions): Promise<Backend> 
   return {
     handlers,
     shutdown: () => {
+      threads.stopWaking();
       shutdownPromise ??= teardown();
       return shutdownPromise;
     },

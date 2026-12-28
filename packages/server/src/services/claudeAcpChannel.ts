@@ -64,9 +64,8 @@ export function spawnClaudeAcpProcess(cwd: string): ChildProcess {
 
 /**
  * Claude Code's own tools for starting and steering other agents. AgentForge replaces them
- * with its `agentforge` MCP thread tools, so that every agent the user's agents start is a
- * thread on the board rather than an invisible in-process subagent. `Task` is `Agent`'s
- * former name.
+ * with the `agentforge` MCP tools so persistent and disposable workers both show up
+ * in their parent's Subagents panel. `Task` is the former name of `Agent`.
  */
 export const CLAUDE_CROSS_THREAD_TOOLS = [
   "Agent",
@@ -81,4 +80,9 @@ export const CLAUDE_CROSS_THREAD_TOOLS = [
 /** `_meta` for claude-agent-acp's session/new, load and fork. */
 export function claudeSessionMeta() {
   return { claudeCode: { options: { disallowedTools: CLAUDE_CROSS_THREAD_TOOLS } } };
+}
+
+/** For a single written answer: no tools, and no session left in the user's history. */
+export function claudeTextOnlyMeta() {
+  return { claudeCode: { options: { persistSession: false, tools: [] } } };
 }

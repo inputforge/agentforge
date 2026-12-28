@@ -3,6 +3,7 @@ import { Children, Fragment } from "react";
 import type { ReactNode } from "react";
 
 import { AGENTS } from "../../lib/agents";
+import { useThreadMachine } from "../../hooks/useThreadMachine";
 import { useStore } from "../../store";
 import type { Thread } from "../../types";
 
@@ -38,12 +39,16 @@ export function ProjectMeta({ projectId }: { projectId: string }) {
 }
 
 export function AgentMeta({ thread, prefix }: { thread: Thread; prefix?: string }) {
+  const machine = useThreadMachine(thread.projectId);
   const { icon: Icon, name } = AGENTS[thread.agentType];
   return (
     <span className="flex min-w-0 items-center gap-1">
       {prefix}
       <Icon size={12} className="shrink-0" />
-      <span className="truncate">{name}</span>
+      <span className="truncate">
+        {name}
+        {machine && ` · ${machine}`}
+      </span>
     </span>
   );
 }

@@ -59,12 +59,18 @@ export class ServerRegistry {
   private readonly remotes = new Map<string, ServerConnection>();
   private stored: StoredServer[];
   private readonly storePath: string;
+  private automatic = false;
+  private excluded = new Set<string>();
+  private discoveryTimer?: NodeJS.Timeout;
+  private readonly linking = new Map<string, Promise<boolean>>();
+  private stopped = false;
 
   constructor(
     userData: string,
     private readonly secrets: SecretBox,
     socketPath: () => string,
     private readonly listener: ConnectionListener,
+    private readonly routeConnected?: (source: string, target: string) => void,
   ) {
     this.storePath = join(userData, "servers.json");
     this.local = new ServerConnection({
@@ -106,6 +112,141 @@ export class ServerRegistry {
       throw new Error("That server is no longer configured.");
     }
     return connection;
+  }
+
+  autoConnect(enabled?: boolean): boolean {
+    if (enabled === undefined) return this.automatic;
+    if (typeof enabled !== "boolean") throw new Error("Expected a boolean.");
+    this.automatic = enabled;
+    this.save();
+    clearTimeout(this.discoveryTimer);
+    this.scheduleDiscovery();
+    return enabled;
+  }
+
+  private scheduleDiscovery(delay = 300) {
+    if (!this.automatic || this.stopped) return;
+    clearTimeout(this.discoveryTimer);
+    this.discoveryTimer = setTimeout(() => {
+      this.scheduleDiscovery(60000);
+      const online = [...this.remotes.values()].filter((c) => c.isConnected());
+      if (online.length < 2) return;
+      for (const source of online) {
+        void this.discoverFrom(source, online).catch((error: Error) =>
+          log.warn("Fleet discovery failed", { source: source.id, error: error.message }),
+        );
+      }
+    }, delay);
+  }
+
+  private async discoverFrom(source: ServerConnection, online: ServerConnection[]) {
+    const peers = await source.call("fleet.peers", []);
+    if (!Array.isArray(peers)) return;
+    for (const target of online) {
+      const key = source.id + ":" + target.id;
+      if (
+        !this.automatic ||
+        this.stopped ||
+        this.remotes.get(source.id) !== source ||
+        !source.isConnected()
+      )
+        return;
+      if (
+        source === target ||
+        this.remotes.get(target.id) !== target ||
+        !target.isConnected() ||
+        peers.includes(target.id) ||
+        this.excluded.has(key) ||
+        this.linking.has(key)
+      )
+        continue;
+      void this.link(source.id, target.id, true).catch((error: Error) =>
+        log.warn("Direct fleet route unavailable", { route: key, error: error.message }),
+      );
+    }
+  }
+
+  private link(a: string, b: string, automatic: boolean) {
+    const key = a + ":" + b;
+    const existing = this.linking.get(key);
+    if (existing) return existing;
+    const pending = this.configure(a, b, "connect", automatic).finally(() =>
+      this.linking.delete(key),
+    );
+    this.linking.set(key, pending);
+    return pending;
+  }
+
+  async direct(a: string, b: string, action: "status" | "connect" | "disconnect") {
+    if (action === "status") return this.configure(a, b, action);
+    if (action !== "connect" && action !== "disconnect")
+      throw new Error("Invalid fleet operation.");
+    if (!this.remotes.has(a) || !this.remotes.has(b) || a === b)
+      throw new Error("Choose two paired remote servers.");
+    const key = a + ":" + b;
+    if (action === "connect") {
+      this.excluded.delete(key);
+      this.save();
+      return this.link(a, b, false);
+    }
+    this.excluded.add(key);
+    this.save();
+    await this.linking.get(key)?.catch(() => {});
+    return this.configure(a, b, action);
+  }
+
+  private async configure(
+    a: string,
+    b: string,
+    action: "status" | "connect" | "disconnect",
+    automatic = false,
+  ): Promise<boolean> {
+    const left = this.stored.find((s) => s.id === a);
+    const right = this.stored.find((s) => s.id === b);
+    if (!left || !right || a === b) throw new Error("Choose two paired remote servers.");
+    const disconnect = async () => {
+      await Promise.all([
+        this.get(a).call("fleet.disconnect", [b, "outgoing"]),
+        this.get(b).call("fleet.disconnect", [a, "incoming"]),
+      ]);
+    };
+    if (action === "disconnect") {
+      await disconnect();
+      return false;
+    }
+    const has = async (source: StoredServer, target: StoredServer) => {
+      const peers = await this.get(source.id).call("fleet.peers", []);
+      return Array.isArray(peers) && peers.includes(target.id);
+    };
+    if (action === "status") return has(left, right);
+    if (action !== "connect") throw new Error("Invalid fleet operation.");
+    const link = async (source: StoredServer, target: StoredServer) => {
+      const { deviceId, secret } = (await this.get(target.id).call("fleet.grant", [
+        source.id,
+        source.name,
+      ])) as { deviceId: string; secret: string };
+      const { id, name, host, port } = target;
+      await this.get(source.id).call("fleet.connect", [{ id, name, host, port, deviceId, secret }]);
+    };
+    try {
+      await link(left, right);
+      if (
+        automatic &&
+        (!this.automatic ||
+          this.excluded.has(a + ":" + b) ||
+          !this.stored.includes(left) ||
+          !this.stored.includes(right))
+      ) {
+        await disconnect();
+        return false;
+      }
+
+      this.routeConnected?.(a, b);
+      return true;
+    } catch (error) {
+      await disconnect().catch(() => {});
+      throw error;
+    }
   }
 
   async pair(text: string): Promise<ServerEntry> {
@@ -164,6 +305,7 @@ export class ServerRegistry {
 
   /** Keeps the last known name, so an offline server is still recognisable. */
   remember(connection: ServerConnection): void {
+    if (connection.kind === "remote" && connection.isConnected()) this.scheduleDiscovery();
     const stored = this.stored.find((entry) => entry.id === connection.id);
     if (stored && stored.name !== connection.name) {
       stored.name = connection.name;
@@ -172,6 +314,8 @@ export class ServerRegistry {
   }
 
   stopAll(): void {
+    this.stopped = true;
+    clearTimeout(this.discoveryTimer);
     this.local.stop();
     for (const connection of this.remotes.values()) {
       connection.stop();
@@ -206,7 +350,16 @@ export class ServerRegistry {
   private load(): StoredServer[] {
     let entries: unknown[];
     try {
-      const parsed = JSON.parse(readFileSync(this.storePath, "utf8")) as { servers?: unknown };
+      const parsed = JSON.parse(readFileSync(this.storePath, "utf8")) as {
+        servers?: unknown;
+        autoConnect?: unknown;
+        excluded?: unknown;
+      };
+      this.automatic = parsed.autoConnect === true;
+      if (Array.isArray(parsed.excluded))
+        this.excluded = new Set(
+          parsed.excluded.filter((key): key is string => typeof key === "string"),
+        );
       entries = Array.isArray(parsed.servers) ? parsed.servers : [];
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -224,6 +377,9 @@ export class ServerRegistry {
   }
 
   private save(): void {
-    writePrivateFile(this.storePath, `${JSON.stringify({ servers: this.stored }, null, 2)}\n`);
+    writePrivateFile(
+      this.storePath,
+      `${JSON.stringify({ servers: this.stored, autoConnect: this.automatic, excluded: [...this.excluded] }, null, 2)}\n`,
+    );
   }
 }

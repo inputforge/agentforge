@@ -26,7 +26,7 @@ AgentForge runs AI coding agents as conversations (threads) across all of the us
 
 ## Operating Context
 
-Used alongside the user's editor, terminal, git and pull request workflow. Main surfaces: the project sidebar, Home (the work queue across projects with the system chat), project overview (initiatives, milestones, coordinator chat), and the thread view (chat as the main pane, with Diff, Shell, Tasks and Initiative panels docked in splits). Threads waiting on the user are counted on the Dock badge and raise OS notifications.
+AgentForge runs alongside the user's editor, terminal, git and pull request workflow. The main surfaces are project navigation, Home (the work queue across projects with the system chat), project overview (initiatives, milestones and coordinator chat), and the thread view (chat with panels for subagents, artifacts, diffs, shell, tasks and initiatives). Project navigation and right-hand panels split the workspace by default and automatically float over it in small windows. Settings → Appearance controls each side independently in wider windows. The bottom split stays docked. Threads waiting on the user are counted on the Dock badge and raise OS notifications.
 
 ## Capabilities and Constraints
 

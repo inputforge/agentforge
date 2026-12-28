@@ -5,7 +5,14 @@ export type { ThreadPanel };
 /** Where a panel docks: the right of the chat (vsplit) or below it (hsplit). */
 export type Dock = "right" | "bottom";
 
-export const PANEL_ORDER: readonly ThreadPanel[] = ["initiative", "tasks", "diff", "shell"];
+export const PANEL_ORDER: readonly ThreadPanel[] = [
+  "initiative",
+  "subagents",
+  "artifacts",
+  "tasks",
+  "diff",
+  "shell",
+];
 
 export interface ThreadLayout {
   dockOf: Record<ThreadPanel, Dock>;
@@ -24,7 +31,14 @@ const MAX_SIZE = 0.85;
 
 export const DEFAULT_LAYOUT: ThreadLayout = {
   active: { bottom: null, right: "initiative" },
-  dockOf: { diff: "right", initiative: "right", shell: "bottom", tasks: "right" },
+  dockOf: {
+    subagents: "right",
+    artifacts: "right",
+    diff: "right",
+    initiative: "right",
+    shell: "bottom",
+    tasks: "right",
+  },
   open: ["initiative"],
   metadata: true,
   size: { bottom: 0.35, right: 0.4 },
@@ -99,6 +113,12 @@ export function panelsIn(
   );
 }
 
+/** A panel remembered for a different kind of thread may not be available here. */
+export function visiblePanel(layout: ThreadLayout, dock: Dock, panels: ThreadPanel[]) {
+  const active = layout.active[dock];
+  return active && panels.includes(active) ? active : panels[0];
+}
+
 export function showPanel(layout: ThreadLayout, panel: ThreadPanel): ThreadLayout {
   const dock = layout.dockOf[panel];
   return {
@@ -127,15 +147,6 @@ export function closePanel(layout: ThreadLayout, panel: ThreadPanel): ThreadLayo
         : layout.active,
     open: layout.open.filter((p) => p !== panel),
   };
-}
-
-export function togglePanel(layout: ThreadLayout, panel: ThreadPanel): ThreadLayout {
-  const dock = layout.dockOf[panel];
-  if (!layout.open.includes(panel)) {
-    return showPanel(layout, panel);
-  }
-  // An open panel behind another tab comes forward rather than closing.
-  return layout.active[dock] === panel ? closePanel(layout, panel) : showPanel(layout, panel);
 }
 
 export function movePanel(layout: ThreadLayout, panel: ThreadPanel, to: Dock): ThreadLayout {

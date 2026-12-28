@@ -62,6 +62,11 @@ describe("threadNeedsAttention", () => {
   });
 });
 
+it("leaves settled and snoozed threads out", () => {
+  expect(threadNeedsAttention(thread({ settledAt: 1, status: "error" }))).toBe(false);
+  expect(threadNeedsAttention(thread({ snoozedUntil: 1, unread: true }))).toBe(false);
+});
+
 describe("countNeedsAttention", () => {
   it("counts each thread once", () => {
     const threads = [

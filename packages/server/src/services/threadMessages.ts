@@ -16,10 +16,13 @@ export function promptForAgent(body: string, origin: PromptOrigin): string {
   if (origin.kind !== "agent") return body;
 
   const { action, sender } = origin;
+  if (action === "result") {
+    return `[AgentForge delegation ${origin.outcome} from ${JSON.stringify(sender.title)} (threadId: ${sender.id})]\n\n${body}\n\nArtifacts: ${JSON.stringify(origin.artifacts)}\nUse read_thread for details.`;
+  }
   const heading = action === "delegation" ? "Started by" : "Message from";
   const reply =
     action === "delegation"
-      ? `Return your result in chat for wait_for_threads. If send_message is available, you can also report to threadId ${sender.id}.`
+      ? `${origin.lifetime === "disposable" ? "You are a one-shot subagent sharing your parent's checkout. " : ""}Return your result in chat. Use publish_artifact for finished files and create_doc for shared Markdown when available. AgentForge automatically sends your result to threadId ${sender.id}.`
       : `If a reply is needed, use send_message to threadId ${sender.id}.`;
   return `[${heading} AgentForge thread ${JSON.stringify(sender.title)} (threadId: ${sender.id})]\n\n${body}\n\n${reply}`;
 }

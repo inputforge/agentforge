@@ -7,11 +7,37 @@
  * the OS-native behaviour for free.
  */
 
-import { app, Menu, shell, type BrowserWindow, type MenuItemConstructorOptions } from "electron";
+import { app, Menu, shell, type MenuItemConstructorOptions } from "electron";
 
+import type { AppCommand } from "@agentforge/common/ipc";
 import { logFilePath } from "./logger.ts";
 
 const isMac = process.platform === "darwin";
+
+type RunCommand = (command: AppCommand) => void;
+
+/** Elsewhere than macOS the accelerator is only shown: Ctrl+K and Ctrl+[ belong to a focused shell. */
+function command(
+  run: RunCommand,
+  name: AppCommand,
+  label: string,
+  accelerator?: string,
+): MenuItemConstructorOptions {
+  return { accelerator, click: () => run(name), id: name, label, registerAccelerator: isMac };
+}
+
+function goMenu(run: RunCommand): MenuItemConstructorOptions {
+  return {
+    label: "Go",
+    submenu: [
+      command(run, "back", "Back", "CmdOrCtrl+["),
+      command(run, "forward", "Forward", "CmdOrCtrl+]"),
+      { type: "separator" },
+      command(run, "fleet", "Fleet"),
+      command(run, "search", "Find Thread or File", "CmdOrCtrl+K"),
+    ],
+  };
+}
 
 function appMenu(): MenuItemConstructorOptions[] {
   if (!isMac) {
@@ -35,10 +61,14 @@ function appMenu(): MenuItemConstructorOptions[] {
   ];
 }
 
-function fileMenu(): MenuItemConstructorOptions {
+function fileMenu(run: RunCommand): MenuItemConstructorOptions {
   return {
     label: "File",
-    submenu: [isMac ? { role: "close" } : { role: "quit" }],
+    submenu: [
+      command(run, "new-thread", "New Thread", "CmdOrCtrl+N"),
+      { type: "separator" },
+      isMac ? { role: "close" } : { role: "quit" },
+    ],
   };
 }
 
@@ -59,10 +89,12 @@ function editMenu(): MenuItemConstructorOptions {
   };
 }
 
-function viewMenu(): MenuItemConstructorOptions {
+function viewMenu(run: RunCommand): MenuItemConstructorOptions {
   return {
     label: "View",
     submenu: [
+      command(run, "toggle-sidebar", "Toggle Sidebar", "CmdOrCtrl+B"),
+      { type: "separator" },
       { role: "reload" },
       { role: "forceReload" },
       { role: "toggleDevTools" },
@@ -112,13 +144,14 @@ function helpMenu(): MenuItemConstructorOptions {
   };
 }
 
-export function buildMenu(_window: BrowserWindow): void {
+export function buildMenu(run: RunCommand): void {
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
       ...appMenu(),
-      fileMenu(),
+      fileMenu(run),
       editMenu(),
-      viewMenu(),
+      viewMenu(run),
+      goMenu(run),
       windowMenu(),
       helpMenu(),
     ]),

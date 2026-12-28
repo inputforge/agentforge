@@ -12,22 +12,26 @@ export function ThreadDiffTab({ threadId }: { threadId: string }) {
   const setDiff = useStore((s) => s.setDiff);
   const addNotification = useStore((s) => s.addNotification);
   // Keyed by thread, so a fresh mount is always loading.
+  const [error, setError] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [comments, setComments] = useState<DiffComment[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Initial fetch; live updates arrive as diff-updated events.
   useEffect(() => {
+    if (!isLoading) return;
+    const initial = useStore.getState().diffs[threadId];
     let cancelled = false;
     Promise.all([api.threads.getDiff(threadId), api.threads.listComments(threadId)])
       .then(([nextDiff, nextComments]) => {
         if (!cancelled) {
-          setDiff(threadId, nextDiff);
+          // The checkout may have changed while the comments were loading.
+          if (useStore.getState().diffs[threadId] === initial) setDiff(threadId, nextDiff);
           setComments(nextComments);
         }
       })
-      .catch(() => {
-        // A repo mid-rebase or without commits has no diff to show; the view says so.
+      .catch((failure: Error) => {
+        if (!cancelled) setError(failure.message);
       })
       .finally(() => {
         if (!cancelled) {
@@ -37,7 +41,7 @@ export function ThreadDiffTab({ threadId }: { threadId: string }) {
     return () => {
       cancelled = true;
     };
-  }, [threadId, setDiff]);
+  }, [threadId, setDiff, isLoading]);
 
   const handleAddComment = useCallback(
     async (
@@ -74,13 +78,26 @@ export function ThreadDiffTab({ threadId }: { threadId: string }) {
       await api.threads.submitReview(threadId);
       setComments([]);
       addNotification({ message: "Review sent to the agent.", type: "info" });
-    } catch (error) {
-      addNotification({ message: (error as Error).message, type: "error" });
+    } catch (failure) {
+      addNotification({ message: (failure as Error).message, type: "error" });
     } finally {
       setIsSubmitting(false);
     }
   }, [threadId, addNotification]);
 
+  const handleRetry = useCallback(() => {
+    setError("");
+    setIsLoading(true);
+  }, []);
+  if (error)
+    return (
+      <div role="alert" className="p-4 text-sm text-danger">
+        <p className="break-words">Couldn’t load changes. {error}</p>
+        <button type="button" className="btn-secondary mt-2" onClick={handleRetry}>
+          Try again
+        </button>
+      </div>
+    );
   return (
     <div className="flex flex-col h-full">
       {comments.length > 0 && (

@@ -11,6 +11,8 @@ export function IconButton({
   disabled,
   spin,
   buttonRef,
+  controls,
+  expanded,
 }: {
   icon: LucideIcon;
   label: string;
@@ -20,6 +22,8 @@ export function IconButton({
   disabled?: boolean;
   spin?: boolean;
   buttonRef?: Ref<HTMLButtonElement>;
+  controls?: string;
+  expanded?: boolean;
 }) {
   return (
     <button
@@ -28,7 +32,7 @@ export function IconButton({
       className={clsx(
         "inline-flex size-7 flex-shrink-0 items-center justify-center rounded transition-colors disabled:opacity-40",
         active
-          ? "bg-accent-soft text-accent"
+          ? "bg-fg/10 text-fg-strong"
           : "text-fg-muted not-disabled:hover:bg-hover not-disabled:hover:text-fg",
       )}
       onClick={onClick}
@@ -36,8 +40,10 @@ export function IconButton({
       title={label}
       aria-label={label}
       aria-pressed={active}
+      aria-expanded={expanded}
+      aria-controls={controls}
     >
-      <Icon size={16} className={spin ? "animate-spin" : undefined} />
+      <Icon size={16} strokeWidth={1.75} className={spin ? "animate-spin" : undefined} />
     </button>
   );
 }

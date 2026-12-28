@@ -10,6 +10,7 @@ import type {
   GitHubIssueState,
   IntegrationProvider,
   MoveToWorktreeOptions,
+  ThreadOrganizing,
   RemoteAccess,
   ServerArgs,
   ServerMethod,
@@ -89,6 +90,15 @@ export const api = {
     config: (projectId: string, agentType: AgentType, customCommand?: string) =>
       invoke(() => byProject(projectId), "agents.config", projectId, agentType, customCommand),
   },
+  artifacts: {
+    list: (projectId: string) => invoke(() => byProject(projectId), "artifacts.list", projectId),
+    read: (projectId: string, id: string, revision: number) =>
+      invoke(() => byProject(projectId), "artifacts.read", projectId, id, revision),
+    publish: (threadId: string, path: string) =>
+      invoke(() => byThread(threadId), "artifacts.publish", threadId, path),
+    save: async (projectId: string, id: string, revision: number) =>
+      client("artifacts.save", byProject(projectId), projectId, id, revision),
+  },
   attachments: {
     /** Files bound for a remote server are uploaded to it by main. */
     pick: (serverId: string) => client("attachments.pick", serverId),
@@ -156,6 +166,9 @@ export const api = {
     ) => invoke(serverId, "integrations.saveConfig", provider, data, projectId),
   },
 
+  links: { ready: () => client("links.ready") },
+  swipe: { enabled: () => client("swipe.enabled") },
+
   projects: {
     add: (serverId: string, path: string) => invoke(serverId, "projects.add", path),
     list: (serverId: string) => invoke(serverId, "projects.list"),
@@ -178,6 +191,12 @@ export const api = {
   },
 
   servers: {
+    autoConnect: (enabled?: boolean) =>
+      enabled === undefined
+        ? client("servers.autoConnect")
+        : client("servers.autoConnect", enabled),
+    direct: (a: string, b: string, action: "status" | "connect" | "disconnect") =>
+      client("servers.direct", a, b, action),
     list: () => client("servers.list"),
     pair: (link: string) => client("servers.pair", link),
     reconnect: (id: string) => client("servers.reconnect", id),
@@ -245,15 +264,22 @@ export const api = {
     deleteComment: (id: string, commentId: string) =>
       invoke(() => byThread(id), "threads.deleteComment", id, commentId),
     exitPlanMode: (id: string) => invoke(() => byThread(id), "threads.exitPlanMode", id),
-    getChat: (id: string) => invoke(() => byThread(id), "threads.getChat", id),
+    getChat: (id: string, viaThreadId = id) =>
+      invoke(() => byThread(viaThreadId), "threads.getChat", id),
     getDiff: (id: string) => invoke(() => byThread(id), "threads.getDiff", id),
     interrupt: (id: string) => invoke(() => byThread(id), "threads.interrupt", id),
+    delegations: (id: string) => invoke(() => byThread(id), "threads.delegations", id),
     list: (serverId: string) => invoke(serverId, "threads.list"),
     listArchived: (serverId: string) => invoke(serverId, "threads.listArchived"),
     listComments: (id: string) => invoke(() => byThread(id), "threads.listComments", id),
     markRead: (id: string) => invoke(() => byThread(id), "threads.markRead", id),
     moveToWorktree: (id: string, options?: MoveToWorktreeOptions) =>
       invoke(() => byThread(id), "threads.moveToWorktree", id, options),
+    organize: (id: string, change: ThreadOrganizing) =>
+      invoke(() => byThread(id), "threads.organize", id, change),
+    moveToProject: (id: string, projectId: string) =>
+      invoke(() => byThread(id), "threads.moveToProject", id, projectId),
+    regenerateTitle: (id: string) => invoke(() => byThread(id), "threads.regenerateTitle", id),
     rebase: (id: string) => invoke(() => byThread(id), "threads.rebase", id),
     rename: (id: string, title: string) => invoke(() => byThread(id), "threads.rename", id, title),
     restart: (id: string) => invoke(() => byThread(id), "threads.restart", id),

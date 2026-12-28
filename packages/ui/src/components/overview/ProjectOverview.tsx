@@ -1,8 +1,9 @@
-import { FolderGit2, Terminal } from "lucide-react";
+import { Terminal } from "lucide-react";
 import { useCallback, useMemo } from "react";
 
 import { useStore } from "../../store";
 import type { Project } from "../../types";
+import { ProjectMark } from "../projects/ProjectMark";
 import { NewThreadButton } from "../layout/NewThreadButton";
 import { IconButton } from "../layout/IconButton";
 import { PaneActions, PaneBar, PaneHeading, PaneTitle } from "../layout/PaneBar";
@@ -26,7 +27,7 @@ export function ProjectOverview({ project }: { project: Project }) {
     <div className="flex flex-col h-full min-w-0">
       <PaneBar>
         <PaneTitle>
-          <FolderGit2 size={16} className="text-fg-faint" />
+          <ProjectMark project={project} />
           <PaneHeading>{project.name}</PaneHeading>
         </PaneTitle>
         <PaneActions>

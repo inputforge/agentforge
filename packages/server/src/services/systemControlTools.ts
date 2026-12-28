@@ -17,6 +17,14 @@ export interface SystemControl {
  * or leak tokens; uploads, PTYs and read receipts are the UI's plumbing, of no use to an agent.
  */
 type Withheld =
+  | "fleet.worker"
+  | "fleet.connect"
+  | "fleet.disconnect"
+  | "fleet.peers"
+  | "fleet.grant"
+  | "projects.prepare"
+  | "artifacts.read"
+  | "artifacts.publish"
   | "attachments.upload"
   | "devices.invite"
   | "devices.list"
@@ -44,6 +52,7 @@ const METHODS: Record<ControlMethod, string> = {
   "agents.claude.path": "() → string|null",
   "agents.config":
     "(projectId, agentType: claude-code|codex|antigravity|custom, customCommand?) → config options|null",
+  "artifacts.list": "(projectId) → published files",
   "docs.create": "(projectId, {title, markdown}) → doc",
   "docs.history": "(projectId, docId) → revisions",
   "docs.list": "(projectId) → doc summaries",
@@ -61,7 +70,7 @@ const METHODS: Record<ControlMethod, string> = {
   "projects.list": "() → projects",
   "projects.remove": "(projectId) → void. Stops its agents and forgets its threads",
   "projects.update": "(projectId, {name?, baseBranch?}) → project",
-  "remote.listBranches": "(projectId) → {branches}",
+  "remote.listBranches": "(projectId) → {branches, hasCommits}",
   "remote.pull": "(projectId) → void. Fast-forwards the base branch from origin",
   "server.info": "() → server name, version and remote access",
   "server.rename": "(name) → server info",
@@ -85,11 +94,17 @@ const METHODS: Record<ControlMethod, string> = {
   "threads.getChat": "(threadId) → the full conversation",
   "threads.getDiff": "(threadId) → the thread's diff",
   "threads.interrupt": "(threadId) → void. Stops the running turn",
+  "threads.delegations": "(threadId) → subagents, lifetimes and results",
   "threads.list": "() → live threads",
   "threads.listArchived": "() → archived threads",
   "threads.listComments": "(threadId) → diff comments",
   "threads.config": "(threadId) → the agent's config options|null",
   "threads.moveToWorktree": "(threadId, {startPoint?, carryChanges?}) → thread",
+  "threads.organize":
+    "(threadId, {pinned: boolean} | {settled: boolean} | {snoozedUntil: epoch ms|null} | {unread: true}) → thread",
+  "threads.moveToProject":
+    "(threadId, projectId) → thread. Its code and branch stay in the old project",
+  "threads.regenerateTitle": "(threadId) → thread. Its agent writes a new title",
   "threads.rebase": "(threadId) → {success, conflicted, resolving}. Onto its base branch",
   "threads.rename": "(threadId, title) → thread",
   "threads.restart": "(threadId) → void. Restarts its agent",
@@ -151,7 +166,7 @@ const uiTargetSchema = z.discriminatedUnion("page", [
   z.object({ page: z.literal("project"), projectId: z.string() }),
   z.object({
     page: z.literal("thread"),
-    panel: z.enum(["diff", "shell", "tasks", "initiative"]).optional(),
+    panel: z.enum(["subagents", "artifacts", "diff", "shell", "tasks", "initiative"]).optional(),
     threadId: z.string(),
   }),
   z.object({
@@ -205,7 +220,7 @@ function registerUiTools(server: McpServer, broadcast: SystemControl["broadcast"
     {
       description:
         "Show something in the user's AgentForge window: home (where this chat is), a project's " +
-        "overview, a thread (optionally with its diff, shell, tasks or initiative panel), an " +
+        "overview, a thread (optionally with its subagents, artifacts, diff, shell, tasks or initiative panel), an " +
         "initiative, a project doc, the new-thread form filled in for the user to send, the " +
         "archive or settings. Use it when the user asks to see something, not unprompted.",
       inputSchema: z.object({ target: uiTargetSchema }),

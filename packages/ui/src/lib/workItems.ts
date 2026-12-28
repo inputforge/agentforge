@@ -1,3 +1,4 @@
+import { threadIsResting } from "@agentforge/common/attention";
 import { milestonesOf } from "./milestones";
 import type { InitiativeDecision, ProjectThread, Task } from "../types";
 import { assignmentStatusView } from "./threadStatus";
@@ -113,6 +114,7 @@ export function workQueueItems(
   const working: WorkItem[] = [];
   const updates: WorkItem[] = [];
   for (const thread of threads) {
+    if (threadIsResting(thread)) continue;
     const attention = attentionItem(thread, coordinatorIds);
     if (attention) {
       needsYou.push(

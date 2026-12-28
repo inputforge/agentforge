@@ -1,14 +1,24 @@
 import { Archive, ArchiveRestore, Trash2, X } from "lucide-react";
-import { useCallback, useMemo, useState, type MouseEvent } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 
-import { relativeTime } from "../lib/relativeTime";
-import { useStore } from "../store";
+import { IconButton } from "./layout/IconButton";
+import { RelativeTime } from "./ui/RelativeTime";
+import { selectSelectedProject, useStore } from "../store";
 import { ProjectTag } from "./projects/ProjectTag";
 import { EmptyState } from "./ui/EmptyState";
 
 export function ArchiveDrawer({ onClose }: { onClose: () => void }) {
   const allArchived = useStore((s) => s.archivedThreads);
-  const selectedProjectId = useStore((s) => s.selectedProjectId);
+  const project = useStore(selectSelectedProject);
+  const selectedProjectId = project?.id ?? null;
   const unarchiveThread = useStore((s) => s.unarchiveThread);
   const deleteThread = useStore((s) => s.deleteThread);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -20,6 +30,8 @@ export function ArchiveDrawer({ onClose }: { onClose: () => void }) {
     [allArchived, selectedProjectId],
   );
   const titleId = "archive-drawer-title";
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => closeButton.current?.focus(), []);
 
   const handleRestore = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
@@ -46,6 +58,17 @@ export function ArchiveDrawer({ onClose }: { onClose: () => void }) {
     [confirmDelete, deleteThread],
   );
 
+  const handleKey = useCallback(
+    (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        if (confirmDelete) setConfirmDelete(null);
+        else onClose();
+      }
+    },
+    [confirmDelete, onClose],
+  );
+
   return (
     <>
       <div aria-hidden="true" className="fixed inset-0 bg-sidebar/70 z-40" onClick={onClose} />
@@ -54,25 +77,25 @@ export function ArchiveDrawer({ onClose }: { onClose: () => void }) {
         aria-modal="true"
         className="fixed right-0 top-0 bottom-0 w-100 z-50 flex flex-col bg-sidebar border-l border-line shadow-overlay"
         role="dialog"
+        onKeyDown={handleKey}
       >
-        <div className="flex items-center justify-between px-4 py-3 border-b border-line flex-shrink-0">
+        <div className="app-drag flex h-12 shrink-0 items-center justify-between border-b border-line pr-2 pl-4">
           <div className="flex items-center gap-2">
             <Archive size={16} className="text-fg-muted" />
-            <span className="text-base font-semibold text-fg-strong" id={titleId}>
+            <span className="text-base font-medium text-fg-strong" id={titleId}>
               Archived threads
             </span>
             <span className="tag bg-hover text-fg-muted">{archived.length}</span>
           </div>
-          <button
-            aria-label="Close archive drawer"
-            className="text-fg-faint hover:text-fg transition-colors"
+          <IconButton
+            icon={X}
+            label="Close archived threads"
             onClick={onClose}
-            type="button"
-          >
-            <X size={16} strokeWidth={1.5} />
-          </button>
+            buttonRef={closeButton}
+          />
         </div>
 
+        {project && <p className="truncate px-4 pt-3 text-xs text-fg-muted">{project.name}</p>}
         <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-2">
           {archived.length === 0 && (
             <EmptyState
@@ -89,7 +112,7 @@ export function ArchiveDrawer({ onClose }: { onClose: () => void }) {
                   {thread.mode === "worktree" ? thread.branch : "local"}
                 </span>
                 <span className="text-fg-faint text-xs">
-                  {relativeTime(thread.archivedAt ?? thread.updatedAt)}
+                  <RelativeTime at={thread.archivedAt ?? thread.updatedAt} />
                 </span>
                 <div className="ml-auto flex items-center gap-2">
                   <button

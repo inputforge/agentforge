@@ -9,6 +9,9 @@
 
 import type {
   AgentType,
+  FileArtifact,
+  FileArtifactContent,
+  Subagent,
   CodexStatus,
   DecisionAnswer,
   DiffComment,
@@ -42,6 +45,7 @@ import type {
 // ─── Events (server → client) ─────────────────────────────────────────────────
 
 export type ServerEvent =
+  | { type: "delegations-updated"; parentId: string }
   | { type: "thread-updated"; thread: Thread }
   /** The system chat started (or was deleted: null). Later changes arrive as thread-updated. */
   | { type: "system-updated"; thread: Thread | null }
@@ -49,6 +53,7 @@ export type ServerEvent =
   | { type: "threads-sync"; threads: ProjectThread[]; archivedThreads: ProjectThread[] }
   /** Every task of one thread, in board order. */
   | { type: "tasks-updated"; threadId: string; tasks: Task[] }
+  | { type: "artifact-updated"; artifact: FileArtifact }
   | { type: "doc-updated"; doc: ProjectDocSummary }
   | { type: "initiative-activity-updated"; coordinatorId: string }
   | { type: "chat-updated"; threadId: string; state: ThreadChatState }
@@ -156,6 +161,11 @@ export interface DirectoryListing {
 }
 
 export interface ServerMethods {
+  "fleet.grant": (source: string, name: string) => { deviceId: string; secret: string };
+  "fleet.connect": (peer: unknown) => void;
+  "fleet.disconnect": (id: string, direction: "incoming" | "outgoing") => void;
+  "fleet.peers": () => string[];
+  "fleet.worker": (input: unknown, source?: string) => unknown;
   "agents.antigravity.path": () => string | null;
   "agents.claude.path": () => string | null;
   "agents.config": (
@@ -173,6 +183,9 @@ export interface ServerMethods {
   "devices.invite": (host: string) => PairingInvite;
   /** Forget a device and drop its connections. */
   "devices.revoke": (id: string) => void;
+  "artifacts.list": (projectId: string) => FileArtifact[];
+  "artifacts.read": (projectId: string, id: string, revision?: number) => FileArtifactContent;
+  "artifacts.publish": (threadId: string, path: string) => FileArtifact;
   "docs.create": (projectId: string, content: DocContent) => ProjectDoc;
   "docs.history": (projectId: string, id: string) => DocRevision[];
   "docs.list": (projectId: string) => ProjectDocSummary[];
@@ -209,13 +222,15 @@ export interface ServerMethods {
   ) => { ok: boolean };
 
   /** Register the git repo containing `path`. Rejects if it is not one or already added. */
+  /** Local folder picker. Initialization requires a separate user confirmation. */
+  "projects.prepare": (path: string, initialize: boolean) => boolean;
   "projects.add": (path: string) => Project;
   "projects.list": () => Project[];
   /** Stop its agents and forget the project and its threads. Worktrees are removed. */
   "projects.remove": (id: string) => void;
   "projects.update": (id: string, data: { name?: string; baseBranch?: string }) => Project;
 
-  "remote.listBranches": (projectId: string) => { branches: GitBranchInfo[] };
+  "remote.listBranches": (projectId: string) => { branches: GitBranchInfo[]; hasCommits: boolean };
   /** Fast-forward the project's base branch from origin. */
   "remote.pull": (projectId: string) => void;
 
@@ -267,6 +282,7 @@ export interface ServerMethods {
   "threads.getChat": (id: string) => ThreadChatState;
   "threads.getDiff": (id: string) => DiffResult;
   "threads.interrupt": (id: string) => void;
+  "threads.delegations": (id: string) => Subagent[];
   "threads.list": () => ProjectThread[];
   "threads.listArchived": () => ProjectThread[];
   "threads.listComments": (id: string) => DiffComment[];
@@ -277,6 +293,15 @@ export interface ServerMethods {
    * keeping the conversation.
    */
   "threads.moveToWorktree": (id: string, options?: MoveToWorktreeOptions) => Thread;
+  /** Pin, settle, snooze or mark unread. New activity ends a settle or a snooze. */
+  "threads.organize": (id: string, change: ThreadOrganizing) => Thread;
+  /**
+   * Continue a thread in another project on this server. Its code stays behind: a worktree
+   * thread gets a new worktree there, and keeps its old branch here.
+   */
+  "threads.moveToProject": (id: string, projectId: string) => Thread;
+  /** Have the thread's agent write a title from the conversation. */
+  "threads.regenerateTitle": (id: string) => Thread;
   "threads.rebase": (id: string) => { success: boolean; conflicted: boolean; resolving: boolean };
   "threads.rename": (id: string, title: string) => Thread;
   "threads.restart": (id: string) => void;
@@ -286,6 +311,12 @@ export interface ServerMethods {
   "threads.submitReview": (id: string) => { ok: boolean; message: string };
   "threads.unarchive": (id: string) => Thread;
 }
+
+export type ThreadOrganizing =
+  | { pinned: boolean }
+  | { settled: boolean }
+  | { snoozedUntil: number | null }
+  | { unread: true };
 
 export type IntegrationProvider = "github" | "linear";
 export type GitHubIssueState = "open" | "closed" | "all";
@@ -302,6 +333,11 @@ export type ServerHandlers = {
 
 /** Every method name, for validating what a client sends before dispatching it. */
 export const SERVER_METHOD_NAMES: readonly ServerMethod[] = [
+  "fleet.grant",
+  "fleet.connect",
+  "fleet.disconnect",
+  "fleet.peers",
+  "fleet.worker",
   "agents.antigravity.path",
   "agents.claude.path",
   "agents.config",
@@ -312,6 +348,9 @@ export const SERVER_METHOD_NAMES: readonly ServerMethod[] = [
   "initiatives.activity",
   "initiatives.handoffs",
   "initiatives.acknowledgeHandoff",
+  "artifacts.list",
+  "artifacts.read",
+  "artifacts.publish",
   "docs.create",
   "docs.history",
   "docs.list",
@@ -326,6 +365,7 @@ export const SERVER_METHOD_NAMES: readonly ServerMethod[] = [
   "integrations.linear.listIssues",
   "integrations.linear.listTeams",
   "integrations.saveConfig",
+  "projects.prepare",
   "projects.add",
   "projects.list",
   "projects.remove",
@@ -357,12 +397,16 @@ export const SERVER_METHOD_NAMES: readonly ServerMethod[] = [
   "threads.getChat",
   "threads.getDiff",
   "threads.interrupt",
+  "threads.delegations",
   "threads.list",
   "threads.listArchived",
   "threads.listComments",
   "threads.markRead",
   "threads.config",
   "threads.moveToWorktree",
+  "threads.organize",
+  "threads.moveToProject",
+  "threads.regenerateTitle",
   "threads.rebase",
   "threads.rename",
   "threads.restart",

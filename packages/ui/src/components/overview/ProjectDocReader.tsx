@@ -78,7 +78,7 @@ export function ProjectDocReader({ markdown }: { markdown: string }) {
         {entries.length > 0 && (
           <nav
             aria-label="On this page"
-            className="w-full max-w-3xl self-center border-b border-line pb-3 @min-[56rem]:sticky @min-[56rem]:top-4 @min-[56rem]:max-h-[calc(100cqh-2rem)] @min-[56rem]:w-44 @min-[56rem]:shrink-0 @min-[56rem]:self-start @min-[56rem]:overflow-y-auto @min-[56rem]:border-b-0 @min-[56rem]:pb-0"
+            className="w-full max-w-180 self-center border-b border-line pb-3 @min-[56rem]:sticky @min-[56rem]:top-4 @min-[56rem]:max-h-[calc(100cqh-2rem)] @min-[56rem]:w-44 @min-[56rem]:shrink-0 @min-[56rem]:self-start @min-[56rem]:overflow-y-auto @min-[56rem]:border-b-0 @min-[56rem]:pb-0"
           >
             <span className="section-label mb-2 block">On this page</span>
             <ul>
@@ -102,7 +102,7 @@ export function ProjectDocReader({ markdown }: { markdown: string }) {
             </ul>
           </nav>
         )}
-        <article ref={articleRef} className="mx-auto w-full min-w-0 max-w-3xl wrap-anywhere">
+        <article ref={articleRef} className="mx-auto w-full min-w-0 max-w-180 wrap-anywhere">
           {content}
         </article>
       </div>

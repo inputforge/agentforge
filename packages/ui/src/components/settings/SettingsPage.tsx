@@ -1,11 +1,24 @@
 import { SiGithub, SiLinear } from "@icons-pack/react-simple-icons";
-import { clsx } from "clsx";
-import { ArrowLeft, Bot, FolderGit2, Network, Palette, Plus, Server } from "lucide-react";
+import {
+  ArrowLeft,
+  Bot,
+  FolderGit2,
+  Network,
+  Palette,
+  PanelLeft,
+  Plus,
+  Server,
+} from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
 import { LOCAL_SERVER_ID } from "@agentforge/common/ipc";
-import { useStore } from "../../store";
+import { isPinned, useStore } from "../../store";
+import { IconButton } from "../layout/IconButton";
+import { PaneActions, PaneBar, PaneHeading, PaneTitle } from "../layout/PaneBar";
+import { SidebarFrame } from "../layout/SidebarFrame";
+import { SidebarItem } from "../layout/SidebarItem";
+import { SidebarSection } from "../layout/SidebarSection";
 import { Select } from "../ui/Select";
 import { AgentSettings } from "./AgentSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
@@ -47,6 +60,11 @@ const groups = [
 type Section = (typeof groups)[number]["sections"][number];
 
 export function SettingsPage({ onClose }: { onClose: () => void }) {
+  const pinned = useStore((s) => isPinned(s.sidebarLayout, "navigation"));
+  const overlayOpen = useStore((s) => s.sidebarOverlay === "navigation");
+  const toggle = useStore((s) => s.toggleNavigation);
+  const dismiss = useStore((s) => s.dismissSidebar);
+  const expanded = pinned || overlayOpen;
   const projects = useStore((s) => s.projects);
   const servers = useStore((s) => s.servers);
   const serverOfProject = useStore((s) => s.serverOfProject);
@@ -68,12 +86,13 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
   const group = projectScope ? groups[2] : serverScope ? groups[1] : groups[0];
 
   const heading = useRef<HTMLHeadingElement>(null);
-  const content = useRef<HTMLElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    heading.current?.focus();
+    if (!useStore.getState().sidebarOverlay) heading.current?.focus({ preventScroll: true });
   }, []);
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (overlayOpen || document.querySelector("[data-popover-layer]")) return;
     if (event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
       onClose();
     }
@@ -90,154 +109,161 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <div
-      className="absolute inset-0 z-10 flex flex-col bg-canvas sm:flex-row"
-      onKeyDown={handleKeyDown}
-    >
-      <aside className="shrink-0 overflow-y-auto border-b border-line bg-sidebar sm:w-52 sm:border-r sm:border-b-0 lg:w-60">
-        <div className="app-titlebar flex h-10 items-center border-b border-line pr-3">
-          <button
-            className="btn-ghost px-2"
-            onClick={onClose}
-            type="button"
-            title="Back to workspace"
-          >
-            <ArrowLeft size={16} aria-hidden="true" />
-            Back
-          </button>
-        </div>
-        <nav aria-label="Settings" className="grid grid-cols-2 gap-3 py-3 sm:grid-cols-1 sm:gap-5">
+    <div className="absolute inset-0 z-10 flex bg-canvas" onKeyDown={handleKeyDown}>
+      <SidebarFrame
+        label="Settings sidebar"
+        expanded={expanded}
+        overlay={!pinned}
+        titleBar={
+          <>
+            {!pinned && (
+              <IconButton
+                icon={PanelLeft}
+                label={expanded ? "Hide settings sidebar" : "Show settings sidebar"}
+                expanded={expanded}
+                onClick={toggle}
+              />
+            )}
+            <IconButton icon={ArrowLeft} label="Back to workspace" onClick={onClose} />
+            {expanded && <span className="mx-1 flex-1 truncate font-medium text-fg">Settings</span>}
+          </>
+        }
+      >
+        <nav
+          aria-label="Settings"
+          className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-3"
+        >
           {groups.map((item) => (
-            <div key={item.scope} className="min-w-0">
-              <h2 className="section-label px-4 pb-2">{item.name}</h2>
+            <SidebarSection
+              key={item.scope}
+              id={`settings.${item.scope}`}
+              title={item.name}
+              destination={item === group ? selection.id : undefined}
+              count={item.sections.length}
+            >
               {item.sections.map((section) => {
                 const { id, label, icon: Icon } = section;
-                const active = selection.id === id;
                 return (
-                  <button
+                  <SidebarItem
                     key={id}
-                    type="button"
-                    aria-current={active ? "page" : undefined}
-                    className={clsx(
-                      "flex h-8 w-full items-center gap-2 px-4 text-left text-sm transition-colors",
-                      active
-                        ? "bg-selected text-fg-strong"
-                        : "text-fg-muted hover:bg-hover hover:text-fg",
-                    )}
-                    onClick={() => {
+                    label={label}
+                    title={`${item.name}: ${label}`}
+                    active={selection.id === id}
+                    onOpen={() => {
                       setSelection(section);
+                      if (overlayOpen) {
+                        dismiss();
+                        heading.current?.focus({ preventScroll: true });
+                      }
                       content.current?.scrollTo({ top: 0 });
                     }}
                   >
                     <Icon size={16} aria-hidden="true" />
-                    {label}
-                  </button>
+                  </SidebarItem>
                 );
               })}
-            </div>
+            </SidebarSection>
           ))}
         </nav>
-      </aside>
+      </SidebarFrame>
 
       <main
-        ref={content}
         aria-labelledby="settings-heading"
-        className="min-h-0 min-w-0 flex-1 overflow-y-auto"
+        className="flex min-w-0 flex-1 flex-col [--sidebar-controls:4rem]"
       >
-        <div className="mx-auto flex max-w-3xl flex-col gap-5 px-4 py-5 sm:px-8 sm:py-8">
-          <div className="flex flex-wrap items-end justify-between gap-3 border-b border-line pb-4">
-            <div>
-              <p id="settings-scope-label" className="section-label mb-2">
-                {group.name}
-              </p>
-              <h1
-                ref={heading}
-                id="settings-heading"
-                aria-describedby="settings-scope-label"
-                tabIndex={-1}
-                className="text-lg font-semibold text-fg-strong outline-none"
-              >
-                {selection.label}
-              </h1>
-            </div>
+        <PaneBar>
+          <PaneTitle>
+            <h1
+              ref={heading}
+              id="settings-heading"
+              aria-describedby="settings-scope-label"
+              tabIndex={-1}
+              className="flex min-w-0 outline-none"
+            >
+              <PaneHeading>{selection.label}</PaneHeading>
+            </h1>
+            <span id="settings-scope-label" className="shrink-0 text-fg-muted">
+              {group.name}
+            </span>
+          </PaneTitle>
+          <PaneActions>
             {serverScope && server && servers.length > 1 && (
-              <label className="flex max-w-full flex-col gap-1 text-sm text-fg-muted">
-                Server
-                <Select
-                  className="w-56 max-w-full"
-                  value={server.id}
-                  options={servers.map((item) => ({
-                    label: item.name,
-                    title: item.address ?? "This computer",
-                    value: item.id,
-                  }))}
-                  onChange={setServerId}
-                />
-              </label>
+              <Select
+                label="Server"
+                className="w-56"
+                value={server.id}
+                options={servers.map((item) => ({
+                  label: item.name,
+                  title: item.address ?? "This computer",
+                  value: item.id,
+                }))}
+                onChange={setServerId}
+              />
             )}
             {projectScope && project && (
-              <label className="flex max-w-full flex-col gap-1 text-sm text-fg-muted">
-                Project
-                <Select
-                  className="w-56 max-w-full"
-                  value={project.id}
-                  options={projects.map((item) => ({
-                    label: item.name,
-                    title: item.localPath,
-                    value: item.id,
-                  }))}
-                  onChange={setProjectId}
+              <Select
+                label="Project"
+                className="w-56"
+                value={project.id}
+                options={projects.map((item) => ({
+                  label: item.name,
+                  title: item.localPath,
+                  value: item.id,
+                }))}
+                onChange={setProjectId}
+              />
+            )}
+          </PaneActions>
+        </PaneBar>
+        <div ref={content} className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-180 flex-col gap-5 px-4 py-5">
+            {projectScope && !project ? (
+              <div className="card flex flex-col items-start gap-3 p-4">
+                <p role="status" className="text-sm text-fg-muted">
+                  {projectsLoaded
+                    ? "Add a Git repository to configure project settings."
+                    : "Loading projects…"}
+                </p>
+                {projectsLoaded && (
+                  <button
+                    type="button"
+                    className="btn-primary h-8 disabled:opacity-40"
+                    disabled={addingProject}
+                    onClick={() => void handleAddProject()}
+                  >
+                    <Plus size={16} aria-hidden="true" />
+                    {addingProject ? "Adding project…" : "Add project"}
+                  </button>
+                )}
+              </div>
+            ) : selection.id === "app-appearance" ? (
+              <AppearanceSettings />
+            ) : selection.id === "app-servers" ? (
+              <ServersSettings />
+            ) : !projectScope && !server ? null : selection.id === "server-general" ? (
+              <ServerSettings key={server.id} server={server} />
+            ) : selection.id === "server-agents" ? (
+              <AgentSettings key={server.id} serverId={server.id} />
+            ) : selection.id === "project-general" ? (
+              project && <ProjectSettings key={project.id} project={project} />
+            ) : projectScope ? (
+              project && (
+                <IntegrationSettings
+                  key={JSON.stringify([selection.id, project.id])}
+                  provider={selection.provider}
+                  serverId={serverOfProject[project.id] ?? LOCAL_SERVER_ID}
+                  projectId={project.id}
                 />
-              </label>
+              )
+            ) : (
+              <IntegrationSettings
+                key={JSON.stringify([selection.id, server.id])}
+                provider={selection.provider}
+                serverId={server.id}
+                projectId={null}
+              />
             )}
           </div>
-
-          {projectScope && !project ? (
-            <div className="card flex flex-col items-start gap-3 p-4">
-              <p role="status" className="text-sm text-fg-muted">
-                {projectsLoaded
-                  ? "Add a Git repository to configure project settings."
-                  : "Loading projects…"}
-              </p>
-              {projectsLoaded && (
-                <button
-                  type="button"
-                  className="btn-primary h-8 disabled:opacity-40"
-                  disabled={addingProject}
-                  onClick={() => void handleAddProject()}
-                >
-                  <Plus size={16} aria-hidden="true" />
-                  {addingProject ? "Adding project…" : "Add project"}
-                </button>
-              )}
-            </div>
-          ) : selection.id === "app-appearance" ? (
-            <AppearanceSettings />
-          ) : selection.id === "app-servers" ? (
-            <ServersSettings />
-          ) : !projectScope && !server ? null : selection.id === "server-general" ? (
-            <ServerSettings key={server.id} server={server} />
-          ) : selection.id === "server-agents" ? (
-            <AgentSettings key={server.id} serverId={server.id} />
-          ) : selection.id === "project-general" ? (
-            project && <ProjectSettings key={project.id} project={project} />
-          ) : projectScope ? (
-            project && (
-              <IntegrationSettings
-                key={JSON.stringify([selection.id, project.id])}
-                provider={selection.provider}
-                serverId={serverOfProject[project.id] ?? LOCAL_SERVER_ID}
-                projectId={project.id}
-              />
-            )
-          ) : (
-            <IntegrationSettings
-              key={JSON.stringify([selection.id, server.id])}
-              provider={selection.provider}
-              serverId={server.id}
-              projectId={null}
-            />
-          )}
         </div>
       </main>
     </div>

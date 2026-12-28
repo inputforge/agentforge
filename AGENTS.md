@@ -109,7 +109,8 @@ Tickets do not exist: GitHub/Linear issues are only imported into threads as tas
   checkout) or `worktree` (`<repo>/.agentforge/worktrees/<threadId>` on `agent/<threadId>`).
   A local thread can move to a worktree later (`ThreadService.moveToWorktree`: choose a
   start point, optionally copy uncommitted changes, then ACP `session/fork` into the new
-  cwd so the conversation carries over). `planMode` threads are Claude-only and read-only.
+  cwd so the conversation carries over), and an idle thread to another project
+  on its server (`moveToProject`: the conversation is forked, the code stays behind). `planMode` threads are Claude-only and read-only.
 - **System chat** — the one thread with `projectId: null` per server (`system.start`,
   `threadStmts.system()`), run in `<dataDir>/system`. It works across projects: its tools
   are `list_projects`, the thread tools and `control_agentforge` (`systemControlTools.ts`:
@@ -211,6 +212,13 @@ packaged app, so it costs dev disk only.
 - `resolveUserPath.ts` — a Dock/Finder launch inherits launchd's PATH
   (`/usr/bin:/bin:/usr/sbin:/sbin`), not the user's shell PATH. Resolves the real PATH
   once, before anything spawns. Without it, `git` and the agent CLIs are not found.
+
+### Thread links
+
+`agentforge://thread/<id>` (`common/threadLink.ts`) opens a thread on whichever connected
+server has it. Main holds a link that arrives before the renderer calls `links.ready`. Only
+packaged builds register the scheme with the OS. Pairing links share the scheme but are only
+ever pasted into Settings: following one must not pair.
 
 ### Renderer loading
 
@@ -343,18 +351,18 @@ One `tsconfig.json` per package, linked via project references from the root.
 Contract: `packages/common/src/ipc.ts`. The renderer reaches it only through the preload bridge
 (`window.agentforge`).
 
-| Channel              | Direction     | Payload                                                         |
-| -------------------- | ------------- | --------------------------------------------------------------- |
-| `af:invoke`          | renderer→main | `[serverId, ServerMethod, unknown[]]`; replies with an envelope |
-| `af:client`          | renderer→main | `[ClientMethod, unknown[]]`; replies with an envelope           |
-| `af:event`           | main→renderer | `[serverId, ServerEvent]`                                       |
-| `af:client-event`    | main→renderer | `ClientEvent` (`servers-updated`, `focus-thread`)               |
-| `af:pty:data`        | main→renderer | `[serverId, sessionId, string]`                                 |
-| `af:pty:exit`        | main→renderer | `[serverId, sessionId, exitCode]`                               |
-| `af:pty:write`       | renderer→main | `[serverId, sessionId, string]`                                 |
-| `af:pty:resize`      | renderer→main | `[serverId, sessionId, cols, rows]`                             |
-| `af:pty:subscribe`   | renderer→main | `[serverId, sessionId]` — replays scrollback, then streams      |
-| `af:pty:unsubscribe` | renderer→main | `[serverId, sessionId]`                                         |
+| Channel              | Direction     | Payload                                                               |
+| -------------------- | ------------- | --------------------------------------------------------------------- |
+| `af:invoke`          | renderer→main | `[serverId, ServerMethod, unknown[]]`; replies with an envelope       |
+| `af:client`          | renderer→main | `[ClientMethod, unknown[]]`; replies with an envelope                 |
+| `af:event`           | main→renderer | `[serverId, ServerEvent]`                                             |
+| `af:client-event`    | main→renderer | `ClientEvent` (`servers-updated`, `focus-thread`, `open-thread-link`) |
+| `af:pty:data`        | main→renderer | `[serverId, sessionId, string]`                                       |
+| `af:pty:exit`        | main→renderer | `[serverId, sessionId, exitCode]`                                     |
+| `af:pty:write`       | renderer→main | `[serverId, sessionId, string]`                                       |
+| `af:pty:resize`      | renderer→main | `[serverId, sessionId, cols, rows]`                                   |
+| `af:pty:subscribe`   | renderer→main | `[serverId, sessionId]` — replays scrollback, then streams            |
+| `af:pty:unsubscribe` | renderer→main | `[serverId, sessionId]`                                               |
 
 `ServerEvent` types: `thread-updated`, `threads-sync`, `tasks-updated`, `chat-updated`,
 `diff-updated`, `notification`, `projects-updated`, `branch-updated`, `branches-updated`,

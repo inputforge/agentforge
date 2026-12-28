@@ -30,13 +30,27 @@ function publish(doc: ProjectDoc): ProjectDoc {
     throw new Error("Document changed. Read the latest revision and reapply your edits.");
   }
   const { markdown: _markdown, ...summary } = doc;
+  summary.contributorThreadIds = [
+    ...new Set(
+      projectDocStmts
+        .history(doc.projectId, doc.id)
+        .flatMap((r) => (r.authorThreadId ? [r.authorThreadId] : [])),
+    ),
+  ];
   broadcastNotification({ doc: summary, type: "doc-updated" } satisfies ServerEvent);
-  return doc;
+  return { ...doc, contributorThreadIds: summary.contributorThreadIds };
 }
 
 export const projectDocs = {
   list(projectId: string) {
-    return projectDocStmts.list(requireProject(projectId).id).map((doc) => Object.assign({}, doc));
+    const docs = projectDocStmts.list(requireProject(projectId).id);
+    const authors = new Map<string, string[]>();
+    for (const { id, threadId } of projectDocStmts.contributions(projectId)) {
+      const ids = authors.get(id) ?? [];
+      ids.push(threadId);
+      authors.set(id, ids);
+    }
+    return docs.map((doc) => ({ ...doc, contributorThreadIds: authors.get(doc.id) ?? [] }));
   },
   read(projectId: string, id: string, revision?: number) {
     return read(requireProject(projectId).id, id, docRevisionSchema.optional().parse(revision));

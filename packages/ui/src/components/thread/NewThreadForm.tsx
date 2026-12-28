@@ -97,12 +97,14 @@ export function NewThreadForm({
   const [chosenKind, setChosenKind] = useState<ThreadKind>(planMode ? "plan" : "thread");
   const [agentType, setAgentType] = useState<AgentType>("claude-code");
   const [customCommand, setCustomCommand] = useState("");
-  const [mode, setMode] = useState<ThreadMode>("local");
+  const [chosenMode, setMode] = useState<ThreadMode>("local");
   const [startPoint, setStartPoint] = useState("");
   const [creating, setCreating] = useState(false);
 
   const project = projects.find((item) => item.id === chosenProject) ?? projects[0];
   const projectId = project?.id;
+  const empty = useStore((s) => projectId && s.hasCommits[projectId] === false);
+  const mode = empty ? "local" : chosenMode;
 
   const kindOptions = useMemo(() => {
     const kinds: ThreadKind[] = ["thread"];
@@ -151,7 +153,9 @@ export function NewThreadForm({
           projectId,
           prompt: text,
         });
-        useStore.getState().upsertThread(thread);
+        // A live status event may already have overtaken the creation reply.
+        const store = useStore.getState();
+        if (!store.threads.some((item) => item.id === thread.id)) store.upsertThread(thread);
         onCreated(thread);
       } finally {
         setCreating(false);
@@ -182,7 +186,7 @@ export function NewThreadForm({
       {showHeading && (
         <h1 className="mb-6 text-center text-lg font-semibold text-fg-strong">{heading}</h1>
       )}
-      <div className={clsx(floating && "glass transition-colors focus-within:border-accent")}>
+      <div className={clsx(floating && "glass transition-colors focus-within:border-line-strong")}>
         <ThreadComposer
           floating={floating}
           label={kind === "initiative" ? "Initiative goal" : "First message"}

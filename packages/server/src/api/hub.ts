@@ -47,10 +47,12 @@ class Connection implements PtySink {
     /** The paired device behind a remote connection; null for the local socket. */
     readonly deviceId: string | null,
     private readonly handlers: ServerHandlers,
+    readonly source: string | null,
   ) {
     this.rpc = openRpc(stream);
     serveRequests(this.rpc, (method, args) => this.call(method, args));
     this.rpc.onNotification((method, params) => {
+      if (this.source) return;
       this.receive(method, Array.isArray(params) ? params : []);
     });
   }
@@ -75,6 +77,12 @@ class Connection implements PtySink {
     if (method === WIRE.ping) {
       return null;
     }
+    if (this.deviceId !== null && method === "projects.prepare")
+      throw new UnknownMethodError(method);
+    if (this.source && method !== "projects.list" && method !== "fleet.worker")
+      throw new UnknownMethodError(method);
+    if (method === "fleet.worker")
+      return this.handlers["fleet.worker"](args[0], this.source ?? undefined);
     if (!METHODS.has(method)) {
       throw new UnknownMethodError(method);
     }
@@ -131,12 +139,12 @@ export class ConnectionHub {
     this.handlers = handlers;
   }
 
-  accept(stream: Duplex, deviceId: string | null): void {
+  accept(stream: Duplex, deviceId: string | null, source: string | null = null): void {
     if (this.handlers === null || this.closing) {
       stream.destroy();
       return;
     }
-    const connection = new Connection(stream, deviceId, this.handlers);
+    const connection = new Connection(stream, deviceId, this.handlers, source);
     this.connections.add(connection);
     log.info("client connected", { device: deviceId ?? "local" });
     let failure: Error | null = null;
@@ -184,7 +192,7 @@ export class ConnectionHub {
 
   broadcast(event: ServerEvent): void {
     for (const connection of this.connections) {
-      connection.send(WIRE.event, [event]);
+      if (!connection.source) connection.send(WIRE.event, [event]);
     }
   }
 

@@ -81,7 +81,7 @@ export function NotificationToast() {
   }
 
   return (
-    <div className="fixed bottom-4 right-4 flex flex-col gap-2 z-50 max-w-sm w-full">
+    <div className="fixed bottom-4 right-4 flex flex-col gap-2 z-50 w-96">
       {notifications.map((n) => (
         <NotificationItem
           key={n.id}

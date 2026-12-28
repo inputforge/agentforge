@@ -31,6 +31,7 @@ import { Readable } from "node:stream";
 
 import { app, BrowserWindow, nativeTheme, protocol, session, shell } from "electron";
 
+import { parseThreadLink } from "@agentforge/common/threadLink";
 import { createLogger } from "./logger.ts";
 import { MIN_SIZE, restoreWindowState, trackWindowState } from "./windowState.ts";
 
@@ -332,9 +333,11 @@ function isExternallyOpenable(target: string): boolean {
  * BrowserWindow with no guarantees about what it loads. An agent that writes a
  * link is, effectively, untrusted input with a window handle.
  */
-function hardenNavigation(window: BrowserWindow): void {
+function hardenNavigation(window: BrowserWindow, openLink: (link: string) => void): void {
   window.webContents.setWindowOpenHandler(({ url }) => {
-    if (isExternallyOpenable(url)) {
+    if (parseThreadLink(url)) {
+      openLink(url);
+    } else if (isExternallyOpenable(url)) {
       void shell.openExternal(url);
     } else {
       log.warn(`blocked window.open: ${url}`);
@@ -386,13 +389,13 @@ function loadDevServer(window: BrowserWindow, attempt = 1): void {
   });
 }
 
-export function createWindow(): BrowserWindow {
+export function createWindow(openLink: (link: string) => void): BrowserWindow {
   const state = restoreWindowState();
 
   const window = new BrowserWindow({
     // Shown before the renderer paints. The theme is a renderer preference main cannot
     // read, so match the OS scheme with the default theme's canvas.
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#151413" : "#fbfaf8",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#030303" : "#ffffff",
     // Restored, not hardcoded — and already validated against the current displays, so
     // these coordinates are known to be on screen. See windowState.ts.
     ...state.bounds,
@@ -401,6 +404,8 @@ export function createWindow(): BrowserWindow {
     show: false,
     title: "AgentForge",
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
+    // Centres the lights on the 48px title bar, 16px in like the sidebar's own content.
+    trafficLightPosition: { x: 16, y: 17 },
     // Enables the Window Controls Overlay: the `titlebar-area-*` CSS env vars and
     // `navigator.windowControlsOverlay`. `.app-titlebar` (packages/ui/src/index.css) reads
     // `env(titlebar-area-x)` to reserve exactly the width the traffic lights occupy,
@@ -440,7 +445,7 @@ export function createWindow(): BrowserWindow {
   }
   trackWindowState(window);
 
-  hardenNavigation(window);
+  hardenNavigation(window, openLink);
 
   // Avoid the white flash before React paints.
   window.once("ready-to-show", () => window.show());

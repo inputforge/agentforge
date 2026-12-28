@@ -21,7 +21,7 @@ import {
 import { initBroadcast, broadcastNotification } from "./api/broadcast.ts";
 import { ConnectionHub } from "./api/hub.ts";
 import { startBackend } from "./bootstrap.ts";
-import { closeDb } from "./db/index.ts";
+import { closeDb, fleetPeers } from "./db/index.ts";
 import { logger } from "./lib/logger.ts";
 import { AttachmentStore } from "./services/attachmentStore.ts";
 import { DeviceService } from "./services/DeviceService.ts";
@@ -98,8 +98,13 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     const server = await listenSecure(access, {
       onConnection: (socket, identity) => {
         if (identity.kind === "device") {
+          const source = fleetPeers.source(identity.deviceId);
+          if (source === undefined) {
+            socket.destroy();
+            return;
+          }
           devices.touch(identity.deviceId);
-          hub.accept(socket, identity.deviceId);
+          hub.accept(socket, identity.deviceId, source);
           return;
         }
         hub.acceptPairing(socket, (name, previous) => {

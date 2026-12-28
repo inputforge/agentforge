@@ -16,7 +16,7 @@ export function SplitHandle({
 }) {
   const handlePointerDown = useCallback(
     (event: PointerEvent<HTMLDivElement>) => {
-      const parent = event.currentTarget.parentElement?.parentElement;
+      const parent = event.currentTarget.closest("[data-split-container]");
       if (!parent) {
         return;
       }

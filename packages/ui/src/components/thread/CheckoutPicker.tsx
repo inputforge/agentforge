@@ -61,6 +61,14 @@ export function CheckoutPicker({
   startPoint: string;
   onStartPointChange: (value: string) => void;
 }) {
+  const empty = useStore((s) => projectId && s.hasCommits[projectId] === false);
+  const options = empty
+    ? CHECKOUT_OPTIONS.map((option) =>
+        option.value === "worktree"
+          ? { ...option, disabled: true, hint: "Requires a commit" }
+          : option,
+      )
+    : CHECKOUT_OPTIONS;
   return (
     <>
       <Select
@@ -69,7 +77,7 @@ export function CheckoutPicker({
         label="Checkout"
         className="w-auto min-w-0 max-w-48"
         value={mode}
-        options={CHECKOUT_OPTIONS}
+        options={options}
         onChange={onModeChange}
       />
       {mode === "worktree" && projectId && (

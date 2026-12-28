@@ -13,6 +13,8 @@ import {
   parsePairingLink,
 } from "@agentforge/protocol";
 import type { Duplex } from "node:stream";
+import { directFleet } from "./services/directFleet.ts";
+import { projectStmts } from "./db/index.ts";
 import { type RunningServer, startServer } from "./server.ts";
 
 const quiet = { onEvent() {}, onPtyData() {}, onPtyExit() {} };
@@ -124,4 +126,75 @@ describe("startServer", () => {
     ).rejects.toThrow("refused this device");
     local.rpc.close();
   });
+});
+
+it("accepts direct fleet workers, isolates their controls and revokes the route", async () => {
+  dataDir = mkdtempSync(join(tmpdir(), "af-direct-"));
+  const host = "127.0.0.1",
+    port = 40000 + Math.floor(Math.random() * 20000);
+  running = await startServer({ dataDir, remoteAccess: { host, port }, version: "test" });
+  const local = client(await connectLocal(running.socketPath));
+  const source = "aaaaaaaaaaaaaaaa";
+  const grant = (await local.rpc.call("fleet.grant", [source, "Peer"])) as {
+    deviceId: string;
+    secret: string;
+  };
+  const options = {
+    host,
+    port,
+    identity: { kind: "device" as const, deviceId: grant.deviceId },
+    secret: decodeSecret(grant.secret),
+  };
+  const peer = client(await connectSecure(options));
+  await expect(peer.rpc.call("devices.list", [])).rejects.toThrow("unknown method");
+  await expect(peer.rpc.call("fleet.grant", [source, "Peer"])).rejects.toThrow("unknown method");
+  const projectId = "test-project";
+  projectStmts.insert.run({
+    id: projectId,
+    name: "Test",
+    baseBranch: "main",
+    repoUrl: "",
+    createdAt: 0,
+    localPath: dataDir,
+  });
+  expect(await peer.rpc.call("projects.list", [])).toMatchObject([{ id: projectId }]);
+  // Exercise the source transport against the loopback destination in the same fixture.
+  const destination = "cccccccccccccccc";
+  await local.rpc.call("fleet.connect", [
+    { ...grant, host, port, id: destination, name: "Target" },
+  ]);
+  expect(await directFleet(null, {})).toMatchObject([
+    { serverId: destination, projects: [{ id: projectId }] },
+  ]);
+  const child = (await directFleet(destination, {
+    action: "spawn",
+    worker: { kind: "worker", agentType: "codex", projectId, mode: "local" },
+    sender: { id: "parent", title: "Peer" },
+  })) as { threadId: string };
+  expect(
+    await peer.rpc.call("fleet.worker", [{ action: "read", threadId: child.threadId }]),
+  ).toMatchObject({ threadId: child.threadId });
+  const other = (await local.rpc.call("fleet.grant", ["bbbbbbbbbbbbbbbb", "Other"])) as {
+    deviceId: string;
+    secret: string;
+  };
+  const second = client(
+    await connectSecure({
+      ...options,
+      identity: { kind: "device", deviceId: other.deviceId },
+      secret: decodeSecret(other.secret),
+    }),
+  );
+  await expect(
+    second.rpc.call("fleet.worker", [{ action: "read", threadId: child.threadId }, source]),
+  ).rejects.toThrow("Unknown remote worker");
+  second.rpc.close();
+  await local.rpc.call("fleet.disconnect", [destination, "outgoing"]);
+  await expect(
+    directFleet(destination, { action: "read", threadId: child.threadId }),
+  ).rejects.toThrow("No direct connection");
+  await local.rpc.call("fleet.disconnect", [source, "incoming"]);
+  await withTimeout(peer.whenClosed);
+  await expect(connectSecure(options)).rejects.toThrow();
+  local.rpc.close();
 });

@@ -37,32 +37,63 @@ thread's directory with your login shell's PATH.
 
 ## AgentForge tools
 
-AgentForge exposes the `agentforge` MCP server to agents that support MCP over ACP.
-Agents can use the tools directly from their turns.
+Agents that advertise MCP over ACP receive the `agentforge` tool server. In these sessions Claude
+Code's native delegation tools are disabled so AgentForge can track the children. A provider
+without this capability can chat, but cannot call the AgentForge tools.
 
-- **Tasks** — `list_tasks`, `create_task`, `update_task`, scoped to the thread, keep the
-  board current.
-- **Project docs** — `list_docs`, `read_doc`, `create_doc`, and `update_doc` work with the
-  same Markdown documents you can open from **DOCS** in the project overview. Updates
-  require the revision returned by `read_doc`. Plan-mode threads can list and read docs.
-- **Other threads** — `list_threads`, `read_thread`, `spawn_agent`, `send_message`,
-  `wait_for_threads` and `interrupt_thread`. An agent that wants help starts a new thread
-  instead of a hidden subagent, so the helper appears on the board with its own chat,
-  diff and shell. Messages name the sender and start an idle receiver or steer its
-  active turn. If the receiver cannot accept steering, the tool returns an error.
-  `wait_for_threads` returns the threads' status and latest replies. When the client
-  supplies an MCP progress token, it gets updates every 30 seconds and can wait up to
-  an hour (10 minutes by default). Without a token, each call waits at most 120 seconds.
-  If `finished` is false, call again for the threads still marked `busy`.
-  Plan-mode threads can read and wait on other threads, but not start or message them.
-- **Delegation** — `spawn_agent` supports `worker` for implementation, `scout` for
-  read-only research, and `verifier` for checking a worker’s commit in its existing checkout.
-  The coordinator can collect results with `wait_for_threads` or `read_thread`.
-- **Handoffs** — Call `list_initiative_activity` with `pendingForMe: true` to see
-  unacknowledged handoffs addressed to the calling thread.
+### Delegate from a thread
 
-For Claude Code these replace its built-in subagent tools (`Agent`, `SendMessage` and the
-rest), which AgentForge turns off for its sessions.
+- `orchestrator_capabilities` reports providers and available model choices. Use a returned model
+  ID with `spawn_agent`. A custom provider reuses a custom thread's configured command.
+- `spawn_agent` accepts `kind: "worker"` for implementation and `kind: "scout"` for read-only
+  research in Claude plan mode. A worker defaults to the parent's provider and project. A
+  persistent worker can start idle by omitting the prompt. Its first assignment can then arrive
+  through `send_message`.
+- `lifetime: "persistent"` creates a reusable thread. The default checkout is a new worktree or,
+  before a first commit, the local checkout. `lifetime: "disposable"` requires a prompt and uses
+  the parent's checkout for one assignment. Disposable agents cannot spawn children.
+- `list_delegations` lists the caller's children, lifetimes, outcomes and published outputs.
+  Pass `activeOnly` to see pending assignments. The initial assignment reports completion,
+  failure or cancellation to the live parent once. A follow-up in a persistent thread does
+  not repeat that notification.
+- `close_agent` takes `threadId`. Only the spawning parent can close a local child. Repeating the
+  request is safe. An active assignment is cancelled. Persistent children move to the archive
+  and disposable children remain closed. Published revisions remain accessible.
+
+For example, the parent can call `spawn_agent` with
+
+```json
+{
+  "kind": "worker",
+  "lifetime": "disposable",
+  "title": "Report writer",
+  "prompt": "Write reports/summary.md and publish it with publish_artifact."
+}
+```
+
+### Collaborate
+
+Use `list_threads`, `search_threads` and `read_thread` to find context. `send_message` starts
+an idle receiver or steers a running turn when the provider supports it. If steering fails,
+retry when the receiver is idle. `interrupt_thread` cancels the current turn.
+
+`wait_for_threads` returns status and replies, including already closed children. With an MCP
+progress token it reports progress every 30 seconds and can wait up to an hour, with a default
+of 10 minutes. Silent waits are capped at 120 seconds. If `finished` is false, wait again for
+the busy threads or rely on automatic completion. Plan-mode threads can read and wait.
+
+### Share outputs
+
+- `publish_artifact` snapshots one checkout-relative file into the project. `list_artifacts`
+  returns the latest file revisions and can filter by author thread. `read_artifact` takes
+  `id` and optionally `revision`. Pass the returned `nextOffset` as `offset` to continue
+  reading long text. Binary files return metadata.
+- `list_docs`, `read_doc`, `create_doc` and `update_doc` work with shared project Markdown.
+  Pass the current revision to update a document. Use a specific revision to recover an
+  earlier result. Plan-mode agents can read files and documents.
+- `list_tasks`, `create_task`, `create_user_task` and `update_task` manage the thread's checklist.
+  Initiative coordinators also have a `verifier` role for checking a worker's commit and can
+  inspect handoffs with `list_initiative_activity`.
 
 ## Writing good prompts
 
@@ -77,8 +108,7 @@ The thread's first message is the agent's task prompt. A few tips:
 
 A worktree thread gets an isolated git worktree — a full working copy of the repository on
 its own branch (`agent/<threadId>`). Its changes are separate from your checkout and from
-other threads, so several agents can work on the same repository in parallel. Deleting a
-thread removes its worktree; merging archives it.
+other threads, so several agents can work on the same repository in parallel. Archiving keeps the worktree. Deleting the thread removes it.
 
 Local threads work directly in your checkout. Use them for quick changes or investigation,
 and **MOVE TO WORKTREE** if the work grows.

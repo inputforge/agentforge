@@ -50,10 +50,10 @@ export function HomeContent({ project }: { project?: Project }) {
   const handleCreated = useCallback(
     (thread: ProjectThread) => {
       // The agent can take a while to start; do not pull the user back from elsewhere.
-      const { activeDocId, activeThreadId, newThreadPreset, selectedProjectId } =
+      const { activeOutput, activeThreadId, newThreadPreset, selectedProjectId } =
         useStore.getState();
       if (
-        activeDocId === null &&
+        activeOutput === null &&
         activeThreadId === null &&
         newThreadPreset === null &&
         selectedProjectId === (projectId ?? null)
@@ -90,7 +90,7 @@ export function HomeContent({ project }: { project?: Project }) {
       onCreated={handleCreated}
     />
   ) : idle ? (
-    <SystemChat layout="page" />
+    <SystemChat />
   ) : (
     <SystemChatStart />
   );
@@ -133,7 +133,7 @@ export function HomeContent({ project }: { project?: Project }) {
       </div>
       {sideChat && (
         <ChatAside label="System chat">
-          <SystemChat layout="side" />
+          <SystemChat />
         </ChatAside>
       )}
     </div>
@@ -147,7 +147,7 @@ export function Home({ children }: { children?: ReactNode }) {
       <PaneBar>
         <PaneTitle>
           <House size={16} className="text-fg-faint" />
-          <PaneHeading>Home</PaneHeading>
+          <PaneHeading>Fleet</PaneHeading>
         </PaneTitle>
         {systemThread && !children && (
           <PaneActions>

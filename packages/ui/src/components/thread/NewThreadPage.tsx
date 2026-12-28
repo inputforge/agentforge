@@ -17,9 +17,6 @@ export function NewThreadPage({ preset }: { preset: NewThreadPreset }) {
         store.openInitiative(thread.projectId, thread.id);
         return;
       }
-      if (store.selectedProjectId !== null && store.selectedProjectId !== thread.projectId) {
-        store.selectProject(thread.projectId);
-      }
       store.openThread(thread.id);
     },
     [preset],

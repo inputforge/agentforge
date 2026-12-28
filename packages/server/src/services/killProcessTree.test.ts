@@ -12,7 +12,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { killProcessTree } from "./agentProcess.ts";
+import { killProcessTree, terminateAgentProcess } from "./agentProcess.ts";
 
 function isAlive(pid: number): boolean {
   try {
@@ -98,6 +98,24 @@ describe("killProcessTree", () => {
     await waitFor(() => !isAlive(child.pid!), 5000);
     expect(isAlive(child.pid!)).toBe(false);
   }, 15_000);
+
+  it.skipIf(process.platform === "win32")(
+    "reaps a worker that ignores graceful termination",
+    async () => {
+      const child = spawn("sh", ["-c", "trap '' TERM; echo ready; exec sleep 30"], {
+        detached: true,
+      });
+      try {
+        await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+        await terminateAgentProcess(child, 50);
+        await waitFor(() => !isAlive(child.pid!), 2000);
+        expect(isAlive(child.pid!)).toBe(false);
+        expect(child.signalCode).toBe("SIGKILL");
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) killProcessTree(child, "SIGKILL");
+      }
+    },
+  );
 
   it("does nothing when given null", () => {
     expect(() => killProcessTree(null)).not.toThrow();

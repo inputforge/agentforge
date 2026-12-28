@@ -58,18 +58,30 @@ export interface ServerEntry {
 
 // ─── Events (main → renderer) ─────────────────────────────────────────────────
 
+/** What the application menu and the renderer’s own shortcuts can both ask for. */
+export type AppCommand = "back" | "forward" | "fleet" | "new-thread" | "search" | "toggle-sidebar";
+
 export type ClientEvent =
+  | { type: "route-connected"; source: string; target: string }
   | { type: "servers-updated"; servers: ServerEntry[] }
   /**
    * Open a thread, asked for by main rather than the user: a click on an OS notification.
    * Main focuses the window, then tells the renderer where to go, because routing lives in
    * the renderer.
    */
-  | { type: "focus-thread"; serverId: string; threadId: string };
+  | { type: "focus-thread"; serverId: string; threadId: string }
+  | { type: "open-thread-link"; threadId: string }
+  | { type: "command"; command: AppCommand };
 
 // ─── Methods main answers itself ──────────────────────────────────────────────
 
 export interface ClientMethods {
+  "servers.autoConnect": (enabled?: boolean) => boolean;
+  "servers.direct": (a: string, b: string, action: "status" | "connect" | "disconnect") => boolean;
+  /** The thread link that opened the app, if one did. From here on links arrive as events. */
+  "links.ready": () => string | null;
+  /** Whether macOS is set to swipe between pages with two fingers. */
+  "swipe.enabled": () => boolean;
   "servers.list": () => ServerEntry[];
   /** Pair with a server from its link and start using it. */
   "servers.pair": (link: string) => ServerEntry;
@@ -80,6 +92,7 @@ export interface ClientMethods {
   /** The OS folder picker. Only meaningful for the local server, which shares this disk. */
   "dialogs.pickDirectory": () => string | null;
   /** The OS file picker; files bound for a remote server are uploaded to it. */
+  "artifacts.save": (serverId: string, projectId: string, id: string, revision: number) => boolean;
   "attachments.pick": (serverId: string) => PromptAttachment[];
 }
 
@@ -88,8 +101,13 @@ export type ClientArgs<M extends ClientMethod> = Parameters<ClientMethods[M]>;
 export type ClientResult<M extends ClientMethod> = Awaited<ReturnType<ClientMethods[M]>>;
 
 export const CLIENT_METHOD_NAMES: readonly ClientMethod[] = [
+  "artifacts.save",
   "attachments.pick",
   "dialogs.pickDirectory",
+  "servers.autoConnect",
+  "servers.direct",
+  "links.ready",
+  "swipe.enabled",
   "servers.list",
   "servers.pair",
   "servers.reconnect",

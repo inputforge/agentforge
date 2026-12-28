@@ -78,7 +78,7 @@ export function Welcome() {
           <Step
             icon={Circle}
             iconClass="text-fg-faint"
-            title="A git repository"
+            title="A project folder"
             action={
               <button type="button" className="btn-primary" onClick={handleAdd}>
                 <Plus size={16} />
@@ -86,7 +86,7 @@ export function Welcome() {
               </button>
             }
           >
-            Agents work in it directly or in their own worktrees.
+            Choose a Git repository or start one in a new folder.
           </Step>
         </ol>
       </section>

@@ -2,6 +2,7 @@ import { fromMcpServer } from "@agentclientprotocol/sdk/experimental/mcp-server"
 import { McpServer } from "@modelcontextprotocol/server";
 
 import type { Thread } from "@agentforge/common/types";
+import { registerArtifactTools } from "./artifactTools.ts";
 import { registerProjectDocTools } from "./projectDocTools.ts";
 import { registerSystemControlTools, type SystemControl } from "./systemControlTools.ts";
 import { registerTaskTools } from "./taskTools.ts";
@@ -24,6 +25,7 @@ export function createAgentforgeTools(
       registerSystemControlTools(server, thread.id, control);
     } else {
       registerProjectDocTools(server, thread.id);
+      registerArtifactTools(server, thread.id);
       registerTaskTools(server, thread.id);
     }
     registerThreadTools(server, thread.id, threads);

@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { BRIDGE_KEY, LOCAL_SERVER_ID, type ClientEvent } from "@agentforge/common/ipc";
 import type { ServerEvent } from "@agentforge/common/rpc";
 import { api } from "../lib/api";
+import { openThreadLink } from "../lib/openThreadLink";
 import { useStore } from "../store";
 
 function handleClientEvent(event: ClientEvent): void {
@@ -16,6 +17,10 @@ function handleClientEvent(event: ClientEvent): void {
     case "focus-thread": {
       // An OS notification was clicked; main has focused the window, routing is ours.
       store.openThread(event.threadId);
+      break;
+    }
+    case "open-thread-link": {
+      openThreadLink(event.threadId);
       break;
     }
   }
@@ -75,7 +80,16 @@ function handleEvent(serverId: string, event: ServerEvent): void {
       break;
     }
     case "notification": {
-      store.addNotification(event.notification);
+      const { notification } = event;
+      if (
+        notification.type === "agent-done" &&
+        notification.threadId === store.activeThreadId &&
+        !store.newThreadPreset &&
+        !store.isSettingsOpen &&
+        !store.isArchiveOpen
+      )
+        break;
+      store.addNotification(notification);
       break;
     }
     case "projects-updated": {
@@ -90,6 +104,12 @@ function handleEvent(serverId: string, event: ServerEvent): void {
       store.refreshInitiativeActivity(event.coordinatorId);
       break;
     }
+    case "artifact-updated":
+      store.upsertFile(event.artifact);
+      break;
+    case "delegations-updated":
+      store.refreshDelegations(event.parentId);
+      break;
     case "doc-updated": {
       store.upsertDoc(event.doc);
       break;
@@ -114,6 +134,7 @@ export function SessionSocketProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const offServer = window[BRIDGE_KEY].onEvent(handleEvent);
     const offClient = window[BRIDGE_KEY].onClientEvent(handleClientEvent);
+    void api.links.ready().then((threadId) => threadId && openThreadLink(threadId));
     return () => {
       offServer();
       offClient();

@@ -2,9 +2,10 @@ import { clsx } from "clsx";
 import { Monitor, Moon, Sun } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useCallback, useMemo } from "react";
-import type { CSSProperties } from "react";
+import type { ChangeEvent, CSSProperties } from "react";
 
 import { useStore } from "../../store";
+import type { Sidebar } from "../../store";
 import { THEME_IDS, THEMES } from "../../theme";
 import type { Appearance, Palette, ThemeId } from "../../theme";
 import { SettingsPanel } from "./SettingsPanel";
@@ -111,6 +112,21 @@ function AppearanceOption({
   );
 }
 
+function PinOption({ side, label }: { side: Sidebar; label: string }) {
+  const pinned = useStore((s) => s.sidebarLayout.pins[side]);
+  const setPin = useStore((s) => s.setSidebarPin);
+  const change = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => setPin(side, event.target.checked),
+    [setPin, side],
+  );
+  return (
+    <label className="flex w-fit items-center gap-2 text-sm text-fg">
+      <input type="checkbox" className="accent-accent" checked={pinned} onChange={change} />
+      {label}
+    </label>
+  );
+}
+
 export function AppearanceSettings() {
   const theme = useStore((s) => s.theme);
   const appearance = useStore((s) => s.appearance);
@@ -118,7 +134,7 @@ export function AppearanceSettings() {
   return (
     <>
       <SettingsPanel title="Theme" description="Colours for the whole app, the shell and diffs.">
-        <div role="radiogroup" aria-label="Theme" className="grid grid-cols-3 gap-3">
+        <div role="radiogroup" aria-label="Theme" className="grid grid-cols-4 gap-3">
           {THEME_IDS.map((id) => (
             <ThemeOption key={id} id={id} selected={id === theme} />
           ))}
@@ -136,6 +152,15 @@ export function AppearanceSettings() {
               selected={appearance === option.value}
             />
           ))}
+        </div>
+      </SettingsPanel>
+      <SettingsPanel
+        title="Sidebars"
+        description="Pinned sidebars sit beside the conversation. In a small window they always open over it."
+      >
+        <div className="flex flex-col gap-3">
+          <PinOption side="navigation" label="Pin the navigation sidebar" />
+          <PinOption side="right" label="Pin the right panel" />
         </div>
       </SettingsPanel>
     </>

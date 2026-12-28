@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 
 import { z } from "zod";
 
@@ -8,6 +8,7 @@ import type {
   MoveToWorktreeOptions,
   ServerEvent,
   StartSystemChatInput,
+  ThreadOrganizing,
 } from "@agentforge/common/rpc";
 import { AGENT_TYPES, isProjectThread } from "@agentforge/common/types";
 import type {
@@ -26,7 +27,7 @@ import type {
   ThreadMode,
   VerificationReport,
 } from "@agentforge/common/types";
-import { taskStmts, threadStmts } from "../db/index.ts";
+import { delegationStmts, diffCommentStmts, taskStmts, threadStmts } from "../db/index.ts";
 import { errorMeta, logger } from "../lib/logger.ts";
 import { buildCommand } from "./agentProcess.ts";
 import { gitWatcher } from "./GitWatcher.ts";
@@ -35,12 +36,19 @@ import { activityThread, handoffFor, recordInitiativeActivity } from "./initiati
 import { requireProject } from "./ProjectService.ts";
 import { validateAttachments } from "./promptAttachments.ts";
 import { userTaskDonePrompt, workOnTaskPrompt } from "./TaskService.ts";
+import { clipTitle, titlePrompt, writeTitle } from "./threadTitle.ts";
 import { threadSessions } from "./ThreadSessionManager.ts";
 
 const log = logger.child("thread-service");
 
 const MODES: readonly ThreadMode[] = ["local", "worktree"];
-const TITLE_LIMIT = 72;
+const WAKE_CHECK_MS = 60_000;
+const organizingSchema = z.union([
+  z.strictObject({ pinned: z.boolean() }),
+  z.strictObject({ settled: z.boolean() }),
+  z.strictObject({ snoozedUntil: z.number().int().positive().nullable() }),
+  z.strictObject({ unread: z.literal(true) }),
+]);
 const decisionAnswerSchema = z.union([
   z.strictObject({ optionId: z.string().min(1) }),
   z.strictObject({ text: z.string().trim().min(1).max(4000) }),
@@ -130,14 +138,14 @@ export function titleFromPrompt(prompt: string): string {
   const firstSentence = trimmed.split(/(?<=[.!?])\s+/)[0] ?? trimmed;
   const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
   const candidate = firstSentence.length <= firstLine.length ? firstSentence : firstLine;
-  return candidate.length > TITLE_LIMIT
-    ? `${candidate.slice(0, TITLE_LIMIT - 1).trimEnd()}…`
-    : candidate;
+  return clipTitle(candidate);
 }
 
 /** Thread lifecycle: everything that changes what a thread is, as opposed to what it says. */
 export class ThreadService {
   private readonly answeringDecisions = new Set<string>();
+  private readonly titling = new Set<string>();
+  private wakeTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** `systemDir` is where the system chat's agent runs: it has no checkout of its own. */
   constructor(
@@ -220,7 +228,17 @@ export class ThreadService {
       ? this.requireInitiativeWorker(verification.coordinatorId, verification.workerId)
       : undefined;
     const id = randomUUID();
-    let cwd = worker?.cwd ?? project.localPath;
+    const source = origin.kind === "agent" && origin.action === "delegation" ? origin : null;
+    const lifetime = source?.lifetime ?? "persistent";
+    const shared =
+      source && lifetime === "disposable" ? requireLiveProjectThread(source.sender.id) : null;
+    if (
+      shared &&
+      (shared.projectId !== project.id || mode !== "local" || collaboration || !prompt)
+    ) {
+      throw new Error("A disposable subagent needs a prompt and shares its parent's checkout.");
+    }
+    let cwd = shared?.cwd ?? worker?.cwd ?? project.localPath;
     let branch: string | null = null;
     let baseBranch: string | null = null;
     if (mode === "worktree") {
@@ -253,8 +271,15 @@ export class ThreadService {
       unread: false,
       updatedAt: now,
       ...(verification && { verification }),
+      ...(source && { parentThreadId: source.sender.id, lifetime }),
     };
     try {
+      if (source) {
+        const parent = requireLiveThread(source.sender.id);
+        if (parent.planMode || parent.lifetime === "disposable") {
+          throw new Error("This thread cannot delegate.");
+        }
+      }
       if (coordinator) requireOpenCoordinatorSlot(project.id);
       if (delegation) {
         this.requireAssignment(delegation, project.id, mode);
@@ -292,8 +317,11 @@ export class ThreadService {
       }
       throw error;
     }
-    gitWatcher.watchThread(thread);
-    this.syncThreads();
+    if (thread.lifetime !== "disposable") {
+      gitWatcher.watchThread(thread);
+      this.syncThreads();
+    }
+    if (source) this.broadcast({ type: "delegations-updated", parentId: source.sender.id });
 
     if (prompt || attachments.length > 0) {
       this.sendInBackground(thread, prompt, origin, { attachments, config });
@@ -425,6 +453,8 @@ export class ThreadService {
     workerId: string,
     brief: string,
     agentType?: AgentType,
+    config?: AgentConfigChoice,
+    customCommand?: string,
   ): Promise<Thread> {
     const coordinator = this.requireCoordinator(coordinatorId);
     const worker = this.requireInitiativeWorker(coordinatorId, workerId);
@@ -437,7 +467,8 @@ export class ThreadService {
     return this.create(
       {
         agentType: type,
-        customCommand: type === "custom" ? coordinator.command : undefined,
+        config,
+        customCommand: type === "custom" ? (customCommand ?? coordinator.command) : undefined,
         mode: "local",
         planMode: false,
         projectId: coordinator.projectId,
@@ -526,9 +557,17 @@ export class ThreadService {
       throw new Error("message or attachment is required");
     }
     const thread = requireLiveThread(id);
+    const config = validatedConfig(options?.config);
+    if (
+      thread.title === "New thread" &&
+      text?.trim() &&
+      !threadSessions.getChat(id).userMessages.length
+    ) {
+      threadStmts.setTitle(id, titleFromPrompt(text));
+    }
     await threadSessions.send(thread, text, clientId, {
       attachments,
-      config: validatedConfig(options?.config),
+      config,
       delivery: options?.delivery === "steer" ? "steer" : "queue",
       origin: { kind: "user" },
     });
@@ -541,6 +580,10 @@ export class ThreadService {
     action: "message" | "delegation" = "message",
   ) {
     const thread = requireLiveThread(id);
+    // An idle child created without a brief begins its assignment on the first message.
+    if (thread.parentThreadId === sender.id && delegationStmts.get(id)?.status === "created") {
+      action = "delegation";
+    }
     return threadSessions.send(thread, text.trim(), undefined, {
       delivery: action === "message" ? "steer-only" : "queue",
       origin: { kind: "agent", action, sender: { id: sender.id, title: sender.title } },
@@ -565,19 +608,47 @@ export class ThreadService {
     this.sendInBackground(thread, workOnTaskPrompt(task), { kind: "app" });
   }
 
+  /** Tool-only. No caller can retire a sibling or an unrelated user conversation. */
+  async closeAgent(parentId: string, id: string) {
+    const child = requireProjectThread(id);
+    if (child.parentThreadId !== parentId)
+      throw new Error("Only the spawning parent can close this subagent.");
+    if (child.archivedAt === null) {
+      if (child.lifetime === "disposable") await threadSessions.stop(id, "cancelled");
+      else await this.archive(id);
+    }
+    return { closed: true, ...delegationStmts.get(id) };
+  }
+
+  private async stopDisposableChildren(id: string) {
+    await Promise.all(
+      delegationStmts
+        .list(id)
+        .filter((child) => child.lifetime === "disposable" && child.finishedAt === null)
+        .map((child) => threadSessions.discard(child.threadId)),
+    );
+  }
+
   async archive(id: string): Promise<Thread> {
     const thread = requireProjectThread(id);
-    gitWatcher.unwatchThread(thread.id);
-    await threadSessions.stop(thread.id);
+    if (thread.lifetime === "disposable")
+      throw new Error("Use close_agent to stop a disposable subagent.");
     if (threadStmts.archive(thread.id, Date.now()).changes === 0) {
       throw new Error("thread is already archived");
     }
+    gitWatcher.unwatchThread(thread.id);
+    await Promise.all([
+      threadSessions.stop(thread.id, "cancelled"),
+      this.stopDisposableChildren(thread.id),
+    ]);
     this.syncThreads();
     return requireThread(thread.id);
   }
 
   async unarchive(id: string): Promise<Thread> {
     const thread = requireProjectThread(id);
+    if (thread.lifetime === "disposable")
+      throw new Error("Disposable subagents cannot be restored.");
     if (thread.archivedAt === null) {
       throw new Error("thread is not archived");
     }
@@ -602,7 +673,7 @@ export class ThreadService {
   async delete(id: string): Promise<void> {
     const thread = requireThread(id);
     gitWatcher.unwatchThread(id);
-    await threadSessions.discard(id);
+    await Promise.all([threadSessions.discard(id), this.stopDisposableChildren(id)]);
     if (thread.mode === "worktree" && isProjectThread(thread)) {
       await new GitWorktreeManager(requireProject(thread.projectId).localPath).removeWorktree(
         thread.cwd,
@@ -626,6 +697,26 @@ export class ThreadService {
     return this.emitThread(id);
   }
 
+  async regenerateTitle(id: string): Promise<Thread> {
+    const thread = requireLiveProjectThread(id);
+    if (this.titling.has(id)) {
+      throw new Error("A new title is already being written.");
+    }
+    const prompt = titlePrompt(threadSessions.getChat(id));
+    if (!prompt) {
+      throw new Error("Send a message first, so there is something to name.");
+    }
+    mkdirSync(this.systemDir, { recursive: true });
+    this.titling.add(id);
+    try {
+      const title = await writeTitle(thread, prompt, this.systemDir);
+      const current = requireLiveThread(id);
+      return current.title === thread.title ? this.rename(id, title) : current;
+    } finally {
+      this.titling.delete(id);
+    }
+  }
+
   markRead(id: string): void {
     const thread = requireThread(id);
     if (thread.unread) {
@@ -634,8 +725,71 @@ export class ThreadService {
     }
   }
 
+  organize(id: string, input: ThreadOrganizing): Thread {
+    const thread = requireLiveProjectThread(id);
+    const change = organizingSchema.parse(input);
+    const rests =
+      ("settled" in change && change.settled) ||
+      ("snoozedUntil" in change && change.snoozedUntil !== null);
+    if (rests && thread.status === "running") {
+      throw new Error("The agent is still working. Stop it or wait for it to finish.");
+    }
+    if (rests && thread.initiative?.decision) {
+      throw new Error("Answer the open decision first.");
+    }
+    const { pinned = false, settledAt, snoozedUntil, unread } = thread;
+    if ("pinned" in change) {
+      threadStmts.organize(id, { pinned: change.pinned, settledAt, snoozedUntil, unread });
+    } else if ("settled" in change) {
+      threadStmts.organize(id, {
+        pinned,
+        settledAt: change.settled ? Date.now() : undefined,
+        unread: unread && !change.settled,
+      });
+    } else if ("snoozedUntil" in change) {
+      const until = change.snoozedUntil ?? undefined;
+      if (until !== undefined && until <= Date.now()) {
+        throw new Error("Choose a time in the future.");
+      }
+      threadStmts.organize(id, {
+        pinned,
+        snoozedUntil: until,
+        unread: unread && until === undefined,
+      });
+    } else {
+      threadStmts.organize(id, { pinned, unread: true });
+    }
+    this.scheduleWake();
+    return this.emitThread(id);
+  }
+
+  wakeSnoozed(): void {
+    for (const thread of threadStmts.listSnoozed()) {
+      if (thread.snoozedUntil === undefined || thread.snoozedUntil > Date.now()) break;
+      threadStmts.organize(thread.id, { pinned: thread.pinned ?? false, unread: true });
+      this.emitThread(thread.id);
+    }
+    this.scheduleWake();
+  }
+
+  stopWaking(): void {
+    clearTimeout(this.wakeTimer);
+  }
+
+  // Timers pause while a computer sleeps, so a long snooze is checked in short steps.
+  private scheduleWake(): void {
+    clearTimeout(this.wakeTimer);
+    const until = threadStmts.listSnoozed()[0]?.snoozedUntil;
+    if (until === undefined) return;
+    const delay = Math.min(WAKE_CHECK_MS, Math.max(0, until - Date.now()));
+    this.wakeTimer = setTimeout(() => this.wakeSnoozed(), delay);
+    this.wakeTimer.unref();
+  }
+
   async restart(id: string): Promise<void> {
     const thread = requireLiveThread(id);
+    if (thread.lifetime === "disposable")
+      throw new Error("Disposable subagents cannot be restarted.");
     await threadSessions.restart(thread);
   }
 
@@ -655,15 +809,9 @@ export class ThreadService {
    * continues in a forked session rooted at the new cwd.
    */
   async moveToWorktree(id: string, options?: MoveToWorktreeOptions): Promise<Thread> {
-    const thread = requireLiveProjectThread(id);
-    if (thread.verification) {
-      throw new Error("This verifier uses its assigned checkout.");
-    }
+    const thread = this.requireMovable(id);
     if (thread.mode !== "local") {
       throw new Error("thread already has a worktree");
-    }
-    if (threadSessions.isBusy(id)) {
-      throw new Error("wait for the agent's turn to finish, or stop it, before moving");
     }
 
     const project = requireProject(thread.projectId);
@@ -690,21 +838,89 @@ export class ThreadService {
     const moved = requireThread(id);
     gitWatcher.watchThread(moved);
     this.syncThreads();
-    if (thread.sessionId) {
-      try {
-        await threadSessions.restart(moved, { forkFrom: thread.sessionId });
-      } catch (error) {
-        this.broadcast({
-          notification: {
-            message: `Moved to a worktree, but the agent could not restart: ${(error as Error).message}`,
-            threadId: id,
-            type: "error",
-          },
-          type: "notification",
-        });
-      }
-    }
+    await this.continueInNewCheckout(thread, moved);
     return requireThread(id);
+  }
+
+  async moveToProject(id: string, projectId: string): Promise<Thread> {
+    const thread = this.requireMovable(id);
+    const target = requireProject(projectId);
+    if (target.id === thread.projectId) {
+      throw new Error("The thread is already in this project.");
+    }
+    if (thread.initiative || thread.assignment) {
+      throw new Error("A thread in an initiative stays in its project.");
+    }
+    const from = new GitWorktreeManager(requireProject(thread.projectId).localPath);
+    const to = new GitWorktreeManager(target.localPath);
+    const worktree = thread.mode === "worktree";
+    if (worktree && existsSync(thread.cwd) && (await from.hasUncommittedChanges(thread.cwd))) {
+      throw new Error("Commit or discard this worktree's changes before moving the thread.");
+    }
+
+    let checkout: Parameters<typeof threadStmts.setProject>[1] = {
+      baseBranch: null,
+      branch: null,
+      cwd: target.localPath,
+      projectId: target.id,
+    };
+    if (worktree) {
+      const { base, commit } = await to.resolveWorktreeBase(target.baseBranch);
+      const { worktreePath, branch } = await to.createWorktree(id, commit);
+      checkout = { baseBranch: base, branch, cwd: worktreePath, projectId: target.id };
+    }
+    try {
+      this.requireMovable(id);
+    } catch (error) {
+      if (worktree) await to.removeWorktree(checkout.cwd);
+      throw error;
+    }
+
+    gitWatcher.unwatchThread(id);
+    threadStmts.setProject(id, checkout);
+    diffCommentStmts.deleteByThread(id);
+    const moved = requireThread(id);
+    gitWatcher.watchThread(moved);
+    this.syncThreads();
+    this.broadcast({ tasks: taskStmts.listByThread(id), threadId: id, type: "tasks-updated" });
+    await this.continueInNewCheckout(thread, moved);
+    if (worktree) await from.removeWorktree(thread.cwd);
+    return requireThread(id);
+  }
+
+  private requireMovable(id: string): ProjectThread {
+    const thread = requireLiveProjectThread(id);
+    if (
+      thread.lifetime === "disposable" ||
+      delegationStmts
+        .list(id)
+        .some((child) => child.lifetime === "disposable" && child.finishedAt === null)
+    ) {
+      throw new Error("Wait for the disposable subagent to finish before moving this checkout.");
+    }
+    if (thread.verification) {
+      throw new Error("This verifier uses its assigned checkout.");
+    }
+    if (threadSessions.isBusy(id)) {
+      throw new Error("wait for the agent's turn to finish, or stop it, before moving");
+    }
+    return thread;
+  }
+
+  private async continueInNewCheckout(before: Thread, moved: Thread): Promise<void> {
+    if (!before.sessionId) return;
+    try {
+      await threadSessions.restart(moved, { forkFrom: before.sessionId });
+    } catch (error) {
+      this.broadcast({
+        notification: {
+          message: `The thread moved, but the agent could not restart: ${(error as Error).message}`,
+          threadId: moved.id,
+          type: "error",
+        },
+        type: "notification",
+      });
+    }
   }
 
   async setBaseBranch(id: string, baseBranch: string): Promise<Thread> {
@@ -753,7 +969,12 @@ export class ThreadService {
 
   private emitThread(id: string): Thread {
     const thread = requireThread(id);
-    this.broadcast({ thread, type: "thread-updated" });
+    if (thread.parentThreadId) {
+      this.broadcast({ type: "delegations-updated", parentId: thread.parentThreadId });
+    }
+    if (thread.lifetime !== "disposable") {
+      this.broadcast({ thread, type: "thread-updated" });
+    }
     return thread;
   }
 

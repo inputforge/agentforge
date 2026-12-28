@@ -1,5 +1,5 @@
 import { clsx } from "clsx";
-import { Check, ChevronUp, LoaderCircle, Search, ShieldCheck } from "lucide-react";
+import { Check, LoaderCircle, Search, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, KeyboardEvent } from "react";
 
@@ -344,6 +344,7 @@ function ModeSelect({
  */
 export function AgentPicker({
   agentType,
+  configError,
   agents,
   onAgentChange,
   config,
@@ -353,6 +354,7 @@ export function AgentPicker({
   onPick,
 }: {
   agentType: AgentType;
+  configError?: string;
   /** Agents to choose from; omitted once the thread's agent is fixed. */
   agents?: readonly AgentRailOption[];
   onAgentChange?: (agent: AgentType) => void;
@@ -407,14 +409,13 @@ export function AgentPicker({
         aria-expanded={open}
         title={`${agentName}: model, reasoning and permissions`}
         className={clsx(
-          "field flex h-6 w-auto max-w-64 min-w-0 items-center gap-2 px-2 py-0 text-left",
-          open && "border-accent",
+          "flex h-8 w-auto max-w-64 min-w-0 items-center gap-2 rounded px-2 text-left text-fg-muted hover:bg-hover hover:text-fg",
+          open && "bg-hover text-fg",
         )}
         onClick={toggle}
       >
-        <Icon size={16} className="flex-shrink-0 text-fg-faint" />
+        <Icon size={16} className="shrink-0" />
         <span className="min-w-0 flex-1 truncate">{summary}</span>
-        <ChevronUp size={16} className="flex-shrink-0 text-fg-faint" />
       </button>
       <Popover anchor={trigger} open={open} onClose={close} align="end">
         <div
@@ -455,6 +456,13 @@ export function AgentPicker({
                     <LoaderCircle size={16} className="animate-spin" />
                     Starting {agentName} to read its settings…
                   </>
+                ) : configError ? (
+                  <span className="flex flex-col items-center gap-2 break-words text-fg-muted">
+                    {configError}
+                    <button type="button" className="btn-secondary" onClick={onLoad}>
+                      Try again
+                    </button>
+                  </span>
                 ) : config === undefined ? (
                   onLoad ? (
                     "Settings not loaded."

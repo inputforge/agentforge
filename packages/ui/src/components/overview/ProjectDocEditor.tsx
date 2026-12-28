@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ChangeEvent } from "react";
 
 import { api } from "../../lib/api";
-import { relativeTime } from "../../lib/relativeTime";
+import { RelativeTime } from "../ui/RelativeTime";
 import { useStore } from "../../store";
 import type { DocRevision, ProjectDoc, ProjectDocSummary } from "../../types";
 import { IconButton } from "../layout/IconButton";
@@ -26,11 +26,13 @@ function withoutTitleHeading(markdown: string, title: string): string {
 /** A project document: read, its history, and editing a draft, under one pane bar. */
 export function ProjectDocEditor({
   summary,
+  selectedRevision,
   onSave,
   onBack,
   backLabel,
 }: {
   summary: ProjectDocSummary;
+  selectedRevision?: number;
   onSave: (doc: ProjectDoc) => void;
   onBack: () => void;
   backLabel: string;
@@ -38,11 +40,12 @@ export function ProjectDocEditor({
   const { id, projectId, revision } = summary;
   const draft = useStore((s) => s.docDrafts[id]);
   const setDraft = useStore((s) => s.setDocDraft);
-  const [viewSaved, setViewSaved] = useState(false);
+  const [viewSaved, setViewSaved] = useState(selectedRevision !== undefined);
   const [saving, setSaving] = useState(false);
   const [doc, setDoc] = useState<ProjectDoc>();
-  const [selectedRevision, setSelectedRevision] = useState<number>();
-  const [historyOpen, setHistoryOpen] = useState(false);
+  const setSelectedRevision = useStore((s) => s.selectOutputRevision);
+  const [showHistory, setHistoryOpen] = useState(selectedRevision !== undefined);
+  const historyOpen = showHistory || selectedRevision !== undefined;
   const [history, setHistory] = useState<DocRevision[]>([]);
   const [failedRead, setFailedRead] = useState<{ revision: number; message: string }>();
   const [actionError, setActionError] = useState("");
@@ -84,7 +87,7 @@ export function ProjectDocEditor({
 
   const conflict = !!draft && draft.revision !== revision;
   const visible = doc?.revision === targetRevision ? doc : undefined;
-  const edited = !!draft && !viewSaved;
+  const edited = !!draft && !viewSaved && selectedRevision === undefined;
   const readError = failedRead?.revision === targetRevision ? failedRead.message : "";
   const title = (edited ? draft.title : visible?.title) || summary.title;
   const body = useMemo(
@@ -126,14 +129,18 @@ export function ProjectDocEditor({
     setActionError("");
   }, [id, setDraft]);
   const toggleHistory = useCallback(() => {
-    setHistoryOpen((open) => !open);
+    setHistoryOpen(!historyOpen);
     setSelectedRevision(undefined);
     setActionError("");
-  }, []);
-  const chooseRevision = useCallback((value: string) => {
-    setActionError("");
-    setSelectedRevision(value === LATEST ? undefined : Number(value));
-  }, []);
+  }, [historyOpen, setSelectedRevision]);
+  const chooseRevision = useCallback(
+    (value: string) => {
+      setActionError("");
+      setHistoryOpen(true);
+      setSelectedRevision(value === LATEST ? undefined : Number(value));
+    },
+    [setSelectedRevision],
+  );
   const editTitle = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
       if (draft) setDraft(id, { ...draft, title: event.target.value });
@@ -149,13 +156,16 @@ export function ProjectDocEditor({
   const revisionOptions = useMemo<SelectOption<string>[]>(
     () => [
       { label: "Latest revision", value: LATEST },
+      ...(selectedRevision === revision
+        ? [{ label: `Revision ${revision}`, value: String(revision) }]
+        : []),
       ...history.map((item) => ({
         hint: item.author,
         label: `Revision ${item.revision} · ${item.title}`,
         value: String(item.revision),
       })),
     ],
-    [history],
+    [history, selectedRevision, revision],
   );
 
   return (
@@ -170,7 +180,7 @@ export function ProjectDocEditor({
               className="shrink-0 text-xs text-fg-faint"
               title={`Revision ${visible.revision} by ${visible.author}`}
             >
-              r{visible.revision} · {visible.author} · {relativeTime(visible.updatedAt)}
+              r{visible.revision} · {visible.author} · <RelativeTime at={visible.updatedAt} />
             </span>
           )}
         </PaneTitle>

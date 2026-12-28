@@ -1,8 +1,8 @@
 import { RotateCw, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 
-import type { ServerEntry } from "@agentforge/common/ipc";
+import { BRIDGE_KEY, type ServerEntry } from "@agentforge/common/ipc";
 import { api } from "../../lib/api";
 import { useStore } from "../../store";
 import { IconButton } from "../layout/IconButton";
@@ -57,9 +57,87 @@ function ServerRow({ server }: { server: ServerEntry }) {
   );
 }
 
+function DirectPair({ a, b }: { a: ServerEntry; b: ServerEntry }) {
+  const [connected, setConnected] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = window[BRIDGE_KEY].onClientEvent((event) => {
+      if (event.type === "route-connected" && event.source === a.id && event.target === b.id) {
+        active = false;
+        setConnected(true);
+        setError("");
+      }
+    });
+    void api.servers.direct(a.id, b.id, "status").then(
+      (value) => {
+        if (active) setConnected(value);
+      },
+      (reason: Error) => {
+        if (active) setError(reason.message);
+      },
+    );
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [a.id, b.id]);
+  async function change() {
+    setBusy(true);
+    setError("");
+    try {
+      setConnected(await api.servers.direct(a.id, b.id, connected ? "disconnect" : "connect"));
+    } catch (reason) {
+      setError((reason as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <li className="flex flex-wrap items-center gap-3 border-b border-line py-3 last:border-0">
+      <span className="min-w-0 flex-1 truncate text-sm text-fg">
+        {a.name} → {b.name}
+      </span>
+      <button
+        type="button"
+        className="btn-secondary h-8 disabled:opacity-40"
+        disabled={busy || connected === null}
+        onClick={change}
+      >
+        {busy ? "Updating…" : connected ? "Disconnect" : "Connect directly"}
+      </button>
+      {error && (
+        <p className="w-full text-sm text-danger" role="alert">
+          {error}
+        </p>
+      )}
+    </li>
+  );
+}
+
 /** The servers this app uses, and pairing with a new one. */
 export function ServersSettings() {
   const servers = useStore((s) => s.servers);
+  const remotes = servers.filter((s) => s.kind === "remote" && s.status === "connected");
+  const [automatic, setAutomatic] = useState<boolean | null>(null);
+  const [discoveryError, setDiscoveryError] = useState("");
+  useEffect(() => {
+    void api.servers
+      .autoConnect()
+      .then(setAutomatic, (reason: Error) => setDiscoveryError(reason.message));
+  }, []);
+  async function toggleDiscovery() {
+    const previous = automatic;
+    setAutomatic(null);
+    setDiscoveryError("");
+    try {
+      setAutomatic(await api.servers.autoConnect(!previous));
+    } catch (reason) {
+      setAutomatic(previous);
+      setDiscoveryError((reason as Error).message);
+    }
+  }
   const [link, setLink] = useState("");
   const [pairing, setPairing] = useState(false);
   const [error, setError] = useState("");
@@ -97,6 +175,43 @@ export function ServersSettings() {
         </ul>
       </SettingsPanel>
 
+      {servers.some((s) => s.kind === "remote") && (
+        <SettingsPanel
+          title="Direct delegation"
+          description="Agents can run workers in another server’s projects even when this app is closed. Only servers you pair with this desktop are eligible."
+        >
+          <label className="flex items-center gap-2 text-sm text-fg">
+            <input
+              type="checkbox"
+              disabled={automatic === null}
+              checked={automatic === true}
+              onChange={toggleDiscovery}
+            />
+            Automatically connect reachable servers
+          </label>
+          <p className="mt-2 text-xs text-fg-muted">
+            Includes future pairings. Turning this off keeps existing routes. Disconnect a route to
+            revoke access and exclude it from automatic setup.
+          </p>
+          {discoveryError && (
+            <p role="alert" className="text-sm text-danger">
+              {discoveryError}
+            </p>
+          )}
+          {remotes.length > 1 && (
+            <details className="mt-3">
+              <summary className="cursor-pointer text-sm text-fg">Manage routes</summary>
+              <ul>
+                {remotes.flatMap((a) =>
+                  remotes
+                    .filter((b) => b.id !== a.id)
+                    .map((b) => <DirectPair key={a.id + ":" + b.id} a={a} b={b} />),
+                )}
+              </ul>
+            </details>
+          )}
+        </SettingsPanel>
+      )}
       <SettingsPanel
         title="Connect to a server"
         description="On the other machine, turn on remote access and pair a device, or run `agentforge-server pair --host <address>`. Paste the link it gives you here."

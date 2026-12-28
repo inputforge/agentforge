@@ -1,7 +1,7 @@
 import { SiGithub, SiLinear } from "@icons-pack/react-simple-icons";
 import { clsx } from "clsx";
 import { Check, ExternalLink, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from "react";
 
 import { api } from "../../lib/api";
@@ -69,6 +69,13 @@ export function IssueImportModal({
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
+  // Use the top layer so a moving sidebar cannot clip the dialog or take its focus.
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -166,7 +173,8 @@ export function IssueImportModal({
   );
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented && !e.nativeEvent.isComposing) {
+        e.preventDefault();
         onClose();
       }
     },
@@ -174,15 +182,24 @@ export function IssueImportModal({
   );
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-sidebar/70 animate-fade-in"
+    <dialog
+      ref={dialog}
+      onCancel={onClose}
+      aria-modal="true"
+      aria-label="Import issues as tasks"
+      className="fixed inset-0 size-full max-h-none max-w-none items-center justify-center bg-transparent p-0 text-fg open:flex backdrop:bg-sidebar/70 animate-fade-in"
       onClick={handleBackdrop}
       onKeyDown={handleKeyDown}
     >
       <div className="w-140 max-h-[80vh] flex flex-col overflow-hidden rounded-lg border border-line bg-overlay shadow-overlay">
         <div className="flex items-center justify-between px-5 py-3 border-b border-line">
           <span className="text-base font-semibold text-fg-strong">Import issues as tasks</span>
-          <button className="text-fg-faint hover:text-fg" onClick={onClose}>
+          <button
+            type="button"
+            aria-label="Close issue import"
+            className="text-fg-faint hover:text-fg"
+            onClick={onClose}
+          >
             <X size={16} />
           </button>
         </div>
@@ -259,7 +276,7 @@ export function IssueImportModal({
           </div>
         )}
       </div>
-    </div>
+    </dialog>
   );
 }
 

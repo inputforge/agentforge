@@ -373,6 +373,7 @@ function CommentDraftForm({
         submit();
       }
       if (e.key === "Escape") {
+        e.preventDefault();
         onCancel();
       }
     },

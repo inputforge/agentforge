@@ -21,6 +21,7 @@ import { parseArgs } from "node:util";
 import type { PairedDevice, PairingInvite, RemoteAccess } from "@agentforge/common/rpc";
 import { connectLocal, localSocketPath, RpcClient } from "@agentforge/protocol";
 import packageJson from "../package.json" with { type: "json" };
+import { connectFleet } from "./services/fleet.ts";
 import { DEFAULT_REMOTE_PORT } from "./services/serverConfig.ts";
 import { startServer } from "./server.ts";
 
@@ -70,12 +71,14 @@ async function serve(dataDir: string, remoteAccess: RemoteAccess | null | undefi
     `  remote: ${info.remoteAccess ? `${info.remoteAccess.host}:${info.remoteAccess.port}` : "off"}`,
   );
 
+  const stopFleet = connectFleet();
   let exiting = false;
   const exit = (reason: string) => {
     if (exiting) {
       return;
     }
     exiting = true;
+    stopFleet();
     console.log(`stopping (${reason})`);
     void server.shutdown().then(
       () => process.exit(0),

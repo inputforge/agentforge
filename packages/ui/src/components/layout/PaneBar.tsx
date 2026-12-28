@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 /** A content pane's top edge and window drag region. Compose with PaneTitle and PaneActions. */
 export function PaneBar({ children }: { children: ReactNode }) {
   return (
-    <div className="app-drag flex-shrink-0 h-10 flex items-center gap-2 px-4 border-b border-line bg-canvas min-w-0">
+    <div className="pane-bar app-drag flex-shrink-0 h-12 flex items-center gap-2 bg-canvas min-w-0">
       {children}
     </div>
   );
@@ -16,7 +16,7 @@ export function PaneTitle({ children }: { children: ReactNode }) {
 /** The name of what fills the pane: a thread, a project, a document. */
 export function PaneHeading({ children, title }: { children: ReactNode; title?: string }) {
   return (
-    <span className="truncate text-lg font-semibold text-fg-strong" title={title}>
+    <span className="truncate text-base font-medium text-fg-strong" title={title}>
       {children}
     </span>
   );

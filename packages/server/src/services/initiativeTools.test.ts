@@ -103,7 +103,7 @@ test("starts and reviews an initiative through chat tools", async () => {
       type: "object",
       oneOf: expect.any(Array),
     });
-    expect(registered.tools).toHaveLength(25);
+    expect(registered.tools).toHaveLength(33);
     const removed = [
       "create_thread",
       "spawn_research_agent",
@@ -160,8 +160,9 @@ test("starts and reviews an initiative through chat tools", async () => {
     const coordinatorSender = { id: coordinator.id, title: threadStmts.get(coordinator.id)!.title };
     const delegation = { kind: "agent", action: "delegation", sender: coordinatorSender };
     expect(send).toHaveBeenCalledWith(worker, dispatch.prompt, undefined, {
-      delivery: "queue",
-      origin: delegation,
+      attachments: [],
+      config: undefined,
+      origin: { ...delegation, lifetime: "persistent" },
     });
 
     const workerTools = createAgentforgeTools(worker, threads, { broadcast, handlers });

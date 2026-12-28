@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import type { ServerHandlers } from "@agentforge/common/rpc";
 import type { AgentType, Thread } from "@agentforge/common/types";
-import { threadStmts } from "../db/index.ts";
+import { remoteJobs, threadStmts } from "../db/index.ts";
 import { createAgentforgeTools } from "./agentforgeTools.ts";
 import { ThreadService } from "./ThreadService.ts";
 import { threadSessions, type AgentTools } from "./ThreadSessionManager.ts";
@@ -11,6 +11,7 @@ const servers: AgentTools[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.spyOn(remoteJobs, "get").mockReturnValue(undefined);
   vi.spyOn(threadStmts, "get").mockImplementation(
     (id) => ({ id, archivedAt: null, projectId: "project", status: "idle", title: id }) as Thread,
   );

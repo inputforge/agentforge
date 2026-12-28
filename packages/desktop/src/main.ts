@@ -22,7 +22,8 @@
  *   7. `createWindow()`
  */
 
-import { readFile, stat } from "node:fs/promises";
+import { LINK_SCHEME, parseThreadLink } from "@agentforge/common/threadLink";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import {
@@ -30,10 +31,13 @@ import {
   BrowserWindow,
   dialog,
   type BrowserWindow as Win,
+  type MessageBoxOptions,
   type OpenDialogOptions,
+  systemPreferences,
 } from "electron";
 
 import {
+  type AppCommand,
   type ClientEvent,
   IPC_CLIENT_EVENT,
   IPC_EVENT,
@@ -42,7 +46,7 @@ import {
   LOCAL_SERVER_ID,
 } from "@agentforge/common/ipc";
 import type { ServerEvent } from "@agentforge/common/rpc";
-import type { PromptAttachment, Thread } from "@agentforge/common/types";
+import type { FileArtifactContent, PromptAttachment, Thread } from "@agentforge/common/types";
 import { refreshBadge } from "./badge.ts";
 import { LocalServer } from "./localServer.ts";
 import { createLogger, logFilePath } from "./logger.ts";
@@ -203,11 +207,7 @@ function focusThread(serverId: string, threadId: string): void {
   }
 
   const window = mainWindow;
-  if (window.isMinimized()) {
-    window.restore();
-  }
-  window.show();
-  window.focus();
+  showWindow(window);
 
   const event: ClientEvent = { serverId, threadId, type: "focus-thread" };
   if (window.webContents.isLoading()) {
@@ -218,6 +218,65 @@ function focusThread(serverId: string, threadId: string): void {
   }
   window.webContents.send(IPC_CLIENT_EVENT, event);
 }
+
+function showWindow(window: BrowserWindow): void {
+  if (window.isMinimized()) {
+    window.restore();
+  }
+  window.show();
+  window.focus();
+}
+
+const runCommand = (command: AppCommand) => sendClientEvent({ command, type: "command" });
+
+let rendererReady = false;
+let pendingThreadLink: string | null = null;
+
+const SWIPE_SETTING = "AppleEnableSwipeNavigateWithScrolls";
+
+function swipesBetweenPages(): boolean {
+  if (process.platform !== "darwin") return false;
+  // Unset means the macOS default, which is on.
+  systemPreferences.registerDefaults({ [SWIPE_SETTING]: true });
+  return systemPreferences.getUserDefault(SWIPE_SETTING, "boolean");
+}
+
+function openWindow(): BrowserWindow {
+  rendererReady = false;
+  const window = createWindow(openLink);
+  // macOS sends this only for three fingers; the renderer recognises two.
+  window.on("swipe", (_event, direction) => {
+    if (direction === "left") runCommand("back");
+    else if (direction === "right") runCommand("forward");
+  });
+  return window;
+}
+
+/** Links can arrive before there is a window: opening one is how the app may be launched. */
+function openLink(link: string): void {
+  const threadId = parseThreadLink(link);
+  if (mainWindow !== null && !mainWindow.isDestroyed()) {
+    showWindow(mainWindow);
+  }
+  if (threadId === null) {
+    log.warn("ignored a link that is not a thread link");
+    return;
+  }
+  if (rendererReady) {
+    sendClientEvent({ threadId, type: "open-thread-link" });
+  } else {
+    pendingThreadLink = threadId;
+  }
+}
+
+function takePendingLink(): string | null {
+  rendererReady = true;
+  const threadId = pendingThreadLink;
+  pendingThreadLink = null;
+  return threadId;
+}
+
+const linkIn = (argv: string[]) => argv.find((arg) => arg.startsWith(`${LINK_SCHEME}://`));
 
 /** Every connected server's threads. A server that fails to answer counts as none. */
 async function listAllThreads(): Promise<Thread[]> {
@@ -275,10 +334,9 @@ function send(channel: string, ...args: unknown[]): void {
 /** The folder picker behind "Add project". Sheet-attached to the window when there is one. */
 async function pickProjectDirectory(): Promise<string | null> {
   const options: OpenDialogOptions = {
-    buttonLabel: "Add Project",
+    buttonLabel: "Choose folder",
     defaultPath: app.getPath("home"),
-    message:
-      "Choose a git repository. AgentForge keeps thread worktrees in its .agentforge/ folder.",
+    message: "Choose a Git repository or an empty folder to start a project.",
     properties: ["openDirectory", "createDirectory"],
     title: "Add a project",
   };
@@ -286,7 +344,51 @@ async function pickProjectDirectory(): Promise<string | null> {
     mainWindow === null
       ? await dialog.showOpenDialog(options)
       : await dialog.showOpenDialog(mainWindow, options);
-  return canceled ? null : (filePaths[0] ?? null);
+  const path = filePaths[0];
+  if (canceled || !path) return null;
+  const server = requireServers().localServer;
+  if (await server.call("projects.prepare", [path, false])) return path;
+
+  const confirm: MessageBoxOptions = {
+    type: "question",
+    message: "Initialize a Git repository here?",
+    detail:
+      path +
+      "\n\nAgentForge uses Git to review changes and create worktrees. Existing files will stay in place and nothing will be committed.",
+    buttons: ["Initialize Git", "Cancel"],
+    cancelId: 1,
+    defaultId: 0,
+  };
+  const choice = mainWindow
+    ? await dialog.showMessageBox(mainWindow, confirm)
+    : await dialog.showMessageBox(confirm);
+  if (choice.response !== 0) return null;
+  await server.call("projects.prepare", [path, true]);
+  return path;
+}
+
+async function saveArtifact(
+  serverId: string,
+  projectId: string,
+  id: string,
+  revision: number,
+): Promise<boolean> {
+  const file = (await requireServers()
+    .get(serverId)
+    .call("artifacts.read", [projectId, id, revision])) as FileArtifactContent;
+  // The name comes from an agent (possibly on another server). Only a native
+  // dialog chooses the destination. The renderer never supplies a write path.
+  const name =
+    basename(file.title)
+      .replace(/[\\/:*?"<>|]/gu, "_")
+      .replace(/^\.+/u, "") || "artifact";
+  const options = { title: "Save artifact", defaultPath: join(app.getPath("downloads"), name) };
+  const result = mainWindow
+    ? await dialog.showSaveDialog(mainWindow, options)
+    : await dialog.showSaveDialog(options);
+  if (result.canceled || !result.filePath) return false;
+  await writeFile(result.filePath, file.bytes);
+  return true;
 }
 
 /**
@@ -356,9 +458,24 @@ function createServers(): ServerRegistry {
       onPtyData: (serverId, sessionId, data) => send(IPC_PTY_DATA, serverId, sessionId, data),
       onPtyExit: (serverId, sessionId, code) => send(IPC_PTY_EXIT, serverId, sessionId, code),
     },
+    (source, target) => sendClientEvent({ type: "route-connected", source, target }),
   );
 
   localServer = new LocalServer(userData, {
+    async fleet(id, input) {
+      const remotes = registry.connected().filter((c) => c.kind === "remote");
+      if (id === null)
+        return Promise.all(
+          remotes.map(async (c) => ({
+            serverId: c.id,
+            name: c.name,
+            projects: await c.call("projects.list", []),
+          })),
+        );
+      const target = remotes.find((c) => c.id === id);
+      if (!target) throw new Error("Target machine is offline or no longer paired.");
+      return target.call("fleet.worker", [input]);
+    },
     onCrash: (reason) => log.error("local server crashed; restarting", reason),
     onReady: (path) => {
       socketPath = path;
@@ -372,8 +489,14 @@ function registerRouting(registry: ServerRegistry): void {
   registerIpc({
     call: (serverId, method, args) => registry.get(serverId).call(method, args),
     client: {
+      "artifacts.save": saveArtifact,
       "attachments.pick": pickAttachments,
       "dialogs.pickDirectory": pickProjectDirectory,
+      "servers.autoConnect": (enabled?: boolean) => registry.autoConnect(enabled),
+      "servers.direct": (a: string, b: string, action: "status" | "connect" | "disconnect") =>
+        registry.direct(a, b, action),
+      "links.ready": takePendingLink,
+      "swipe.enabled": swipesBetweenPages,
       "servers.list": () => registry.list(),
       "servers.pair": (link: string) => registry.pair(link),
       "servers.reconnect": (id: string) => registry.get(id).connect(),
@@ -437,8 +560,8 @@ async function boot(): Promise<void> {
   await refreshBadge(listAllThreads);
 
   // Step 7
-  mainWindow = createWindow();
-  buildMenu(mainWindow);
+  mainWindow = openWindow();
+  buildMenu(runCommand);
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
@@ -457,14 +580,26 @@ if (!app.requestSingleInstanceLock()) {
   log.info("another instance holds the lock; exiting");
   app.exit(0);
 } else {
-  app.on("second-instance", () => {
-    if (mainWindow === null) {
-      return;
+  if (app.isPackaged) {
+    app.setAsDefaultProtocolClient(LINK_SCHEME);
+  }
+  // macOS delivers links as events; elsewhere they are arguments, to this instance or a second.
+  app.on("open-url", (event, link) => {
+    event.preventDefault();
+    openLink(link);
+  });
+  const launchLink = linkIn(process.argv);
+  if (launchLink) {
+    openLink(launchLink);
+  }
+
+  app.on("second-instance", (_event, argv) => {
+    const link = linkIn(argv);
+    if (link) {
+      openLink(link);
+    } else if (mainWindow !== null) {
+      showWindow(mainWindow);
     }
-    if (mainWindow.isMinimized()) {
-      mainWindow.restore();
-    }
-    mainWindow.focus();
   });
 
   app.on("window-all-closed", () => {
@@ -476,8 +611,8 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0 && servers !== null) {
-      mainWindow = createWindow();
-      buildMenu(mainWindow);
+      mainWindow = openWindow();
+      buildMenu(runCommand);
       mainWindow.on("closed", () => {
         mainWindow = null;
       });

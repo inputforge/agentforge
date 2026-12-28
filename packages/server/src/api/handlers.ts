@@ -26,6 +26,7 @@ import {
   projectStmts,
   taskStmts,
   threadStmts,
+  delegationStmts,
 } from "../db/index.ts";
 import { listDirectory } from "../lib/listDirectory.ts";
 import { errorMeta, logger } from "../lib/logger.ts";
@@ -35,7 +36,7 @@ import { resolveClaudePath } from "../services/claudeAcpChannel.ts";
 import { codexService } from "../services/CodexService.ts";
 import { diffBase } from "../services/GitWatcher.ts";
 import { GitHubService } from "../services/GitHubService.ts";
-import { GitWorktreeManager } from "../services/GitWorktreeManager.ts";
+import { GitWorktreeManager, prepareProjectFolder } from "../services/GitWorktreeManager.ts";
 import { globalConfig } from "../services/GlobalConfigService.ts";
 import {
   acknowledgeInitiativeHandoff,
@@ -43,10 +44,13 @@ import {
   pendingInitiativeHandoffs,
 } from "../services/initiativeActivity.ts";
 import { LinearService } from "../services/LinearService.ts";
+import { fileArtifacts } from "../services/fileArtifacts.ts";
 import { projectDocs } from "../services/ProjectDocService.ts";
 import { gitFor, requireProject, type ProjectService } from "../services/ProjectService.ts";
 import { requireTask, taskService } from "../services/TaskService.ts";
 import { requireThread, type ThreadService } from "../services/ThreadService.ts";
+import { directControls } from "../services/directFleet.ts";
+import { runFleetWorker } from "../services/threadTools.ts";
 import { threadSessions } from "../services/ThreadSessionManager.ts";
 import { killShellSession, spawnShellSession } from "./broadcast.ts";
 
@@ -165,6 +169,8 @@ export interface HandlerDeps {
 
 export function createHandlers({ threads, projects, server }: HandlerDeps): ServerHandlers {
   return {
+    ...directControls(server),
+    "fleet.worker": (input, source) => runFleetWorker(threads, input, source),
     "agents.antigravity.path": resolveAntigravityPath,
     "agents.claude.path": resolveClaudePath,
     "agents.config": (projectId, agentType, customCommand) =>
@@ -177,6 +183,9 @@ export function createHandlers({ threads, projects, server }: HandlerDeps): Serv
     "initiatives.activity": listInitiativeActivity,
     "initiatives.handoffs": pendingInitiativeHandoffs,
     "initiatives.acknowledgeHandoff": (id) => acknowledgeInitiativeHandoff(id),
+    "artifacts.list": fileArtifacts.list,
+    "artifacts.read": fileArtifacts.read,
+    "artifacts.publish": fileArtifacts.publish,
     "docs.create": (projectId, content) => projectDocs.create(projectId, content),
     "docs.history": projectDocs.history,
     "docs.list": projectDocs.list,
@@ -260,6 +269,7 @@ export function createHandlers({ threads, projects, server }: HandlerDeps): Serv
       return { ok: true };
     },
 
+    "projects.prepare": prepareProjectFolder,
     "projects.add": (path) => projects.add(path),
 
     "projects.list": () => projectStmts.list.all(),
@@ -271,7 +281,8 @@ export function createHandlers({ threads, projects, server }: HandlerDeps): Serv
     "remote.listBranches": async (projectId) => {
       const git = gitFor(projectId);
       try {
-        return { branches: await git.listBranches() };
+        const branches = await git.listBranches();
+        return { branches, hasCommits: branches.length > 0 || (await git.hasCommits()) };
       } catch (error) {
         log.error("failed to list branches", { projectId, ...errorMeta(error) });
         throw new Error("Failed to list branches", { cause: error });
@@ -391,6 +402,7 @@ export function createHandlers({ threads, projects, server }: HandlerDeps): Serv
       threadSessions.interrupt(requireThread(id).id);
     },
 
+    "threads.delegations": (id) => delegationStmts.list(requireThread(id).id),
     "threads.list": () => threadStmts.list(),
 
     "threads.listArchived": () => threadStmts.listArchived(),
@@ -400,6 +412,12 @@ export function createHandlers({ threads, projects, server }: HandlerDeps): Serv
     "threads.markRead": (id) => threads.markRead(id),
 
     "threads.moveToWorktree": (id, options) => threads.moveToWorktree(id, options),
+
+    "threads.organize": (id, change) => threads.organize(id, change),
+
+    "threads.moveToProject": (id, projectId) => threads.moveToProject(id, projectId),
+
+    "threads.regenerateTitle": (id) => threads.regenerateTitle(id),
 
     "threads.rebase": (id) => threads.rebase(id),
 

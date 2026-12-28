@@ -227,7 +227,9 @@ export function AddProjectDialog() {
             </p>
           ) : serverId === LOCAL_SERVER_ID ? (
             <div className="flex flex-col items-start gap-3">
-              <p className="text-sm text-fg-muted">Pick a Git repository on this computer.</p>
+              <p className="text-sm text-fg-muted">
+                Choose a Git repository or start one in a new folder.
+              </p>
               <button
                 type="button"
                 className="btn-primary h-8 disabled:opacity-40"
